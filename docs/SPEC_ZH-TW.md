@@ -6,6 +6,7 @@
 對照。未實作或只能部分實作的項目會明確標示。
 
 * 模組：`kpm_anti_brick_strict`
+* 作者：zako
 * 原始碼：`kpm_anti_brick_strict.c`
 * 建置：`Makefile`、`kpm_anti_brick_strict.lds`
 * CI：`.github/workflows/build.yml`
@@ -32,6 +33,12 @@
    攔截並維持 DRYRUN。
 4. 所有使用者指標都以 `compat_strncpy_from_user()` 或
    `_copy_from_user`／`copy_from_user` 讀取，不直接 Dereference。
+5. 本模組使用 KernelPatch 的 function-pointer syscall hook API：
+   `fp_hook_syscalln()`／`fp_unhook_syscalln()`（實際匯出
+   `fp_wrap_syscalln`／`fp_unwrap_syscalln`），不使用 `hook_syscalln()`／
+   inline hook。SukiSU Nova 會在 syscall handler 入口設置 Kprobe（BRK）；
+   inline hook 改寫入口指令會破壞斷點，`fp_*` 只改 `sys_call_table` 的
+   函數指標，保留原函數入口。
 
 ---
 
@@ -77,6 +84,13 @@
 所以原規格書中「ksud 呼叫內建 magiskboot 或 dd（toybox）寫入分區」的描述
 與目前版本不符。本模組因此不需要放行 `dd` 或任何 Shell；只需要辨識 ksud
 本體、子命令、目標分區與父行程鏈。
+
+**系統呼叫入口 Kprobe**：SukiSU Nova 會在 `openat`／`ioctl`／`write` 等
+4 參數 syscall handler 入口設置 Kprobe（BRK 斷點）。inline hook 會改寫
+handler 開頭指令，破壞宿主 Kprobe，造成
+`Unexpected kernel BRK exception at EL1`。本模組因此使用
+`fp_hook_syscalln()` 替換 `sys_call_table` 的函數指標，原 handler 入口
+與 Kprobe 保持完整。
 
 ### 1.3 KPM 載入時序（重要）
 
@@ -147,8 +161,9 @@
   避免用填充字元讓相對路徑繞過檢查；唯讀開啟則忽略該事件。
 * `openat2` 的 `open_how` 以 `_copy_from_user`／`copy_from_user` 讀取；取不到
   時以保守的 `O_RDWR` 處理。
-* Hook 以 `hook_syscalln()` 安裝，於 `anti_brick_exit()` 以
-  `unhook_syscalln()` 解除。
+* Hook 以 `fp_hook_syscalln()` 安裝，於 `anti_brick_exit()` 以
+  `fp_unhook_syscalln()` 解除。它只替換 `sys_call_table` 的函數指標，
+  不改寫原函數入口；避免與 SukiSU Nova 的 Kprobe（BRK）衝突。
 
 未攔截的相關 syscall 列於第 11 節。
 
@@ -508,6 +523,9 @@ path=... uid=... pid=... ppid=... comm=... exe=... chain=... selinux=...
 * 安裝 `gcc-aarch64-linux-gnu` 與 `make`。
 * 執行 `sh -n kpm_antibrick_log.sh`。
 * 編譯 KPM。
+* 驗證 KPM 不含 compiler runtime（`memset`／`memcpy`）依賴，並確認 syscall
+  hook 使用 `fp_wrap_syscalln`／`fp_unwrap_syscalln`，不含
+  `hook_syscalln`／inline hook 依賴。
 * 上傳 artifact。
 * 在 tag 推送時建立 Release（僅 SukiSU 組建）。
 
@@ -530,6 +548,7 @@ path=... uid=... pid=... ppid=... comm=... exe=... chain=... selinux=...
 | qseecom／smcinvoke 限制 | `CAT_CHAR`、`kp_classify_target()`、`kp_is_crypto_hal_path()`、`kp_is_tee_daemon_path()`、`kp_is_keystore_daemon_path()`、`kp_ctx_tee()` |
 | 符號連結繞過 | `kp_open_target()`、`kp_file_target()`、inode `i_rdev` |
 | openat2 | `before_openat2()`、`kp_handle_open()` |
+| syscall hook 方式 | `fp_hook_syscalln()`、`fp_unhook_syscalln()`、`sys_call_table` |
 | 自建設備節點 | `before_mknodat()`、`kp_mknod_allowed()` |
 | 破壞性 ioctl | `before_ioctl()`、`kp_destructive_ioctl()` |
 | 異常 reboot | `before_reboot()`、`kp_reboot_arg_is_dangerous()` |
@@ -614,6 +633,10 @@ path=... uid=... pid=... ppid=... comm=... exe=... chain=... selinux=...
     例外不會匹配。
     請先在 DRYRUN 日誌確認實際 `exe` 欄位；若您的裝置如此，請自行加入
     applet comm 例外。
+21. **fp hook 失敗**：若宿主的 `sys_call_table` 不可用、fp hook chain 已滿，
+    或未匯出 `fp_wrap_syscalln`／`fp_unwrap_syscalln`，模組可能載入失敗（缺
+    符號）或載入後 `hooks(...)` 為 0。`hooks(...)` 非全 1 時不會攔截；請先
+    檢查 `loaded:` 行，勿直接信任 `mode enforce`。
 
 ---
 
@@ -621,7 +644,9 @@ path=... uid=... pid=... ppid=... comm=... exe=... chain=... selinux=...
 
 1. 備份 `boot`、`init_boot`、`vbmeta`、`modemst1`、`modemst2`、`persist`。
 2. 以 DRYRUN 載入，執行 `ksud kpm run kpm_anti_brick_strict "status"`。
-3. 確認 `btf=yes`、`ready=yes`、`parts` 大於 0、`misc_valid=yes`。
+3. 確認 `btf=yes`、`ready=yes`、`parts` 大於 0、`misc_valid=yes`，且
+   `loaded:` 行的 `hooks(...)` 都為 1；dmesg 沒有
+   `Unexpected kernel BRK exception`。
 4. 在 Root Shell 嘗試：
    * `dd if=/dev/zero of=/dev/block/by-name/boot bs=1 count=1`：應出現
      `result=DRYRUN`／`reason=...`。
@@ -646,3 +671,5 @@ path=... uid=... pid=... ppid=... comm=... exe=... chain=... selinux=...
 * 1.0.0：初版。包含 openat／openat2、mknodat、ioctl、reboot、write／
   pwrite64、BTF 偏移、執行期分區表、白名單、ksud boot-patch 例外、misc
   槽位中繼資料守衛、控制命令、DRYRUN、日誌收集器、Makefile 與 CI。
+  系統呼叫 hook 使用 `fp_hook_syscalln()`（`sys_call_table` 函數指標），
+  以避免與 SukiSU Nova 的 Kprobe（BRK）衝突；作者為 zako。

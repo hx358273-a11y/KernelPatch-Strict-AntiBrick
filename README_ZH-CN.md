@@ -13,6 +13,7 @@ KernelPatch／Magisk 类 KPM 宿主设计。
 * 产物：`kpm_anti_brick_strict.kpm`
 * 目标：ARM64、Linux 5.10／5.15／6.1／6.6 GKI
 * 缺省模式：**DRYRUN**（只记录、不拦截）
+* 作者：zako
 * 授权：GPL-2.0-only
 
 完整设计与函数对照： [docs/SPEC_ZH-TW.md](docs/SPEC_ZH-TW.md)
@@ -22,13 +23,21 @@ KernelPatch／Magisk 类 KPM 宿主设计。
 ## 宿主需求
 
 实际拦截需要目前 KernelPatch 提供的 BTF 字段查找 API
-（`kp_btf_available`、`kp_btf_member_offset`）与 `hook_syscalln` API。
-SukiSU Nova 内置的 KernelPatch 0.14.0+ 系列已具备。若宿主完全没有导出 BTF
-KPM 符号，模块会加载失败；若是运行期取不到 BTF 数据，模块仍可加载，但会
-**强制 DRYRUN**，不会阻挡任何操作。
+（`kp_btf_available`、`kp_btf_member_offset`）与 function-pointer 系统调用
+Hook API（`fp_hook_syscalln`／`fp_unhook_syscalln`，实际导出
+`fp_wrap_syscalln`／`fp_unwrap_syscalln`）。SukiSU Nova 内置的
+KernelPatch 0.14.0+ 系列已具备。
+
+本模块刻意使用 `fp_*` 路径，不使用 inline hook。SukiSU Nova 会在系统调用
+handler 入口设置 Kprobe（BRK 断点）；inline hook 会覆写这些断点，破坏宿主
+的 Kprobe。`fp_*` 只替换 `sys_call_table` 的函数指针，原 handler 入口指令
+保持不变。
+
+若宿主完全没有导出 BTF KPM 符号或 `fp_*` 符号，模块会加载失败；若是运行期
+取不到 BTF 数据，模块仍可加载，但会**强制 DRYRUN**，不会阻挡任何操作。
 
 其他 KernelPatch 宿主（例如 APatch 组建）只有在内置的 KernelPatch 同样导出
-BTF KPM 辅助函数与 `hook_syscalln` API 时才能加载。
+BTF KPM 辅助函数与 `fp_*` 系统调用 Hook API 时才能加载。
 
 本模块已分别对以下两份原代码验证可编译：
 
@@ -266,7 +275,8 @@ KernelPatch patch 与上游 KernelPatch 建置。
 ## 信任前请先验证
 
 1. 备份 `boot`、`init_boot`、`vbmeta`、`modemst1`、`modemst2`、`persist`。
-2. 以 DRYRUN 模式加载，检查 `dmesg | grep KPM_ANTI_BRICK`。
+2. 以 DRYRUN 模式加载，检查 `status`，并确认 load 行的 `hooks(...)` 全为 1，
+   dmesg 没有 `Unexpected kernel BRK exception`。
 3. 尝试无害的受保护写入（例如唯读打开 `boot` 不应被挡；从 Root Shell 以
    `O_RDWR` 打开应被记录为 DRYRUN）。
 4. 确认 partition map 与 readiness 都正常后，再切换为 `enforce`。
@@ -278,6 +288,9 @@ KernelPatch patch 与上游 KernelPatch 建置。
 
 * 未拦截 32 比特 compat syscall、`open_by_handle_at`、io_uring、`writev`／
   `pwritev`，也未拦截挂载后的文件系统层写入。
+* 本模块使用 `fp_hook_syscalln`／`sys_call_table`。宿主缺少 fp 符号时会加载
+  失败；若 fp hook 本身失败，模块仍会加载，但 `loaded:` 行的
+  `hooks(...)=0`，不会拦截任何操作。切换 `mode enforce` 前请先确认 hook 旗标。
 * 检查与原始 open 是两个阶段；能在那之间竞速替换路径的 Root 行程，不在
   保证范围内。
 * Hook 是全系统的：每次 `openat`／`openat2` 都会拷贝路径，每次写入打开多做
@@ -298,8 +311,7 @@ KernelPatch patch 与上游 KernelPatch 建置。
 ## 安全提醒
 
 修改底层分区可能让设备永久变砖。请保留可验证的备份，不要在尚未测试救援
-路径的设备上加载 `enforce` 组建。设备特定分区的增补与测试请由原规格书
-提供者负责。
+路径的设备上加载 `enforce` 组建。设备特定分区的增补与测试请由 zako 负责。
 
 ## 授权
 

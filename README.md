@@ -13,6 +13,7 @@ that expose the KernelPatch KPM API, including the BTF KPM helpers.
 * Artifact: `kpm_anti_brick_strict.kpm`
 * Target: ARM64, Linux 5.10 / 5.15 / 6.1 / 6.6 GKI
 * Default mode: **DRYRUN** (log only)
+* Author: zako
 * License: GPL-2.0-only
 
 Detailed design and function mapping: [docs/SPEC_ZH-TW.md](docs/SPEC_ZH-TW.md)
@@ -22,14 +23,24 @@ Detailed design and function mapping: [docs/SPEC_ZH-TW.md](docs/SPEC_ZH-TW.md)
 ## Required host
 
 Enforcement needs the BTF-based field lookup API exported by current
-KernelPatch (`kp_btf_available`, `kp_btf_member_offset`) and the current
-`hook_syscalln` API.  This is present in SukiSU Nova's bundled
-KernelPatch 0.14.0+ line.  If the host lacks the BTF KPM symbols entirely, the
-module fails to load; if BTF data is unavailable at runtime, the module loads
-but **forces DRYRUN** and will not block anything.
+KernelPatch (`kp_btf_available`, `kp_btf_member_offset`) and the
+function-pointer syscall hook API (`fp_hook_syscalln` / `fp_unhook_syscalln`,
+backed by exported `fp_wrap_syscalln` / `fp_unwrap_syscalln`).  This is present
+in SukiSU Nova's bundled KernelPatch 0.14.0+ line.
+
+The module deliberately uses the `fp_*` path, not inline hooks.  SukiSU Nova
+installs Kprobes (BRK breakpoints) at syscall handler entries; an inline hook
+would overwrite those breakpoints.  The `fp_*` implementation only replaces the
+`sys_call_table` function-pointer entries and calls the original handler with
+its entry instructions intact.
+
+If the host lacks the BTF KPM symbols or the `fp_*` symbols entirely, the module
+fails to load; if BTF data is unavailable at runtime, the module loads but
+**forces DRYRUN** and will not block anything.
 
 Other KernelPatch hosts (for example APatch builds) work only when their
-bundled KernelPatch exposes the same BTF KPM helpers and `hook_syscalln` API.
+bundled KernelPatch exposes the same BTF KPM helpers and `fp_*` syscall hook
+API.
 
 The module was checked against the current source of both:
 
@@ -288,7 +299,8 @@ builds against both the SukiSU KernelPatch patch and upstream KernelPatch.
 ## Verify before trusting
 
 1. Back up `boot`, `init_boot`, `vbmeta`, `modemst1`, `modemst2`, `persist`.
-2. Load in DRYRUN mode and check `dmesg | grep KPM_ANTI_BRICK`.
+2. Load in DRYRUN mode, check `status`, and confirm the load line's
+   `hooks(...)` are all 1 with no `Unexpected kernel BRK exception` in dmesg.
 3. Try harmless protected writes (for example, open `boot` read-only must not
    block; opening it `O_RDWR` from a root shell should be logged as DRYRUN).
 4. Switch to `enforce` only after the map and readiness report is healthy.
@@ -302,6 +314,10 @@ items:
 
 * No 32-bit compat syscall hooks; no `open_by_handle_at`, io_uring, `writev` /
   `pwritev`, or mount/filesystem-level writes.
+* The module uses `fp_hook_syscalln`/`sys_call_table`.  If the host lacks the
+  fp symbols, loading fails; if the fp hook itself fails, the module loads but
+  the `loaded:` line will show `hooks(...)=0` and nothing is blocked.  Always
+  check the hook flags before trusting `mode enforce`.
 * The check and the original open are separate; a root process that races the
   path between them is outside the guarantee.
 * The hooks are system-wide: every `openat`/`openat2` copies the path, every
@@ -325,8 +341,8 @@ items:
 
 Editing low-level partitions can permanently brick a device.  Keep verified
 backups and never load an `enforce` build on a device whose recovery path has
-not been tested.  The author of the original checklist is responsible for
-device-specific partition additions and testing.
+not been tested.  zako is responsible for device-specific partition additions
+and testing.
 
 ## License
 

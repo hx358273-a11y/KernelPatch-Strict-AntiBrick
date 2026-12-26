@@ -6,6 +6,7 @@
  * device's low-level identity/security state from accidental or malicious
  * writes initiated by root scripts.
  *
+ * Author: zako
  * Target: SukiSU Nova (KernelPatch KPM host) and APatch compatible KPM hosts.
  * Kernel: Linux 5.10 / 5.15 / 6.1 / 6.6 GKI, ARM64.
  *
@@ -17,6 +18,11 @@
  *    DRYRUN (log-only) mode.
  *  - All user pointers are read with compat_strncpy_from_user() or a kernel
  *    copy helper resolved at init; they are never dereferenced directly.
+ *  - Syscall hooks use fp_hook_syscalln() (sys_call_table function-pointer
+ *    hooks), never inline hooks.  SukiSU Nova installs Kprobes (BRK) at
+ *    syscall handler entries; inline patching would overwrite those
+ *    breakpoints.  fp_* only replaces the table entry and calls the original
+ *    handler with its entry instructions intact.
  *  - Logs are emitted as one dmesg line with the [KPM_ANTI_BRICK] prefix.
  */
 
@@ -46,7 +52,7 @@
 KPM_NAME("kpm_anti_brick_strict");
 KPM_VERSION("1.0.0");
 KPM_LICENSE("GPL v2");
-KPM_AUTHOR("KernelPatch-Strict-AntiBrick");
+KPM_AUTHOR("zako");
 KPM_DESCRIPTION("Strict anti-brick KPM: block unauthorized partition writes, slot switches and interpreter abuse");
 
 /* ------------------------------------------------------------------------- */
@@ -2786,31 +2792,38 @@ static void kp_install_hooks(void)
 {
     hook_err_t e;
 
-    e = hook_syscalln(__NR_openat, 4, before_openat, NULL, NULL);
+    /*
+     * Use sys_call_table function-pointer hooks, not inline hooks.  SukiSU
+     * Nova places Kprobes (BRK breakpoints) at syscall handler entries;
+     * patching the handler's first instructions would corrupt those
+     * breakpoints.  fp_* only replaces the table slot and calls the original
+     * handler unchanged.
+     */
+    e = fp_hook_syscalln(__NR_openat, 4, before_openat, NULL, NULL);
     if (e == 0) g_hook_openat = true;
     else pr_err(KPM_TAG " hook openat failed: %d\n", (int)e);
 
-    e = hook_syscalln(__NR_openat2, 4, before_openat2, NULL, NULL);
+    e = fp_hook_syscalln(__NR_openat2, 4, before_openat2, NULL, NULL);
     if (e == 0) g_hook_openat2 = true;
     else pr_err(KPM_TAG " hook openat2 failed: %d\n", (int)e);
 
-    e = hook_syscalln(__NR_mknodat, 4, before_mknodat, NULL, NULL);
+    e = fp_hook_syscalln(__NR_mknodat, 4, before_mknodat, NULL, NULL);
     if (e == 0) g_hook_mknodat = true;
     else pr_err(KPM_TAG " hook mknodat failed: %d\n", (int)e);
 
-    e = hook_syscalln(__NR_ioctl, 3, before_ioctl, NULL, NULL);
+    e = fp_hook_syscalln(__NR_ioctl, 3, before_ioctl, NULL, NULL);
     if (e == 0) g_hook_ioctl = true;
     else pr_err(KPM_TAG " hook ioctl failed: %d\n", (int)e);
 
-    e = hook_syscalln(__NR_reboot, 4, before_reboot, NULL, NULL);
+    e = fp_hook_syscalln(__NR_reboot, 4, before_reboot, NULL, NULL);
     if (e == 0) g_hook_reboot = true;
     else pr_err(KPM_TAG " hook reboot failed: %d\n", (int)e);
 
-    e = hook_syscalln(__NR_write, 3, before_write, NULL, NULL);
+    e = fp_hook_syscalln(__NR_write, 3, before_write, NULL, NULL);
     if (e == 0) g_hook_write = true;
     else pr_err(KPM_TAG " hook write failed: %d\n", (int)e);
 
-    e = hook_syscalln(__NR_pwrite64, 4, before_pwrite64, NULL, NULL);
+    e = fp_hook_syscalln(__NR_pwrite64, 4, before_pwrite64, NULL, NULL);
     if (e == 0) g_hook_pwrite64 = true;
     else pr_err(KPM_TAG " hook pwrite64 failed: %d\n", (int)e);
 }
@@ -2818,31 +2831,31 @@ static void kp_install_hooks(void)
 static void kp_remove_hooks(void)
 {
     if (g_hook_openat) {
-        unhook_syscalln(__NR_openat, before_openat, NULL);
+        fp_unhook_syscalln(__NR_openat, before_openat, NULL);
         g_hook_openat = false;
     }
     if (g_hook_openat2) {
-        unhook_syscalln(__NR_openat2, before_openat2, NULL);
+        fp_unhook_syscalln(__NR_openat2, before_openat2, NULL);
         g_hook_openat2 = false;
     }
     if (g_hook_mknodat) {
-        unhook_syscalln(__NR_mknodat, before_mknodat, NULL);
+        fp_unhook_syscalln(__NR_mknodat, before_mknodat, NULL);
         g_hook_mknodat = false;
     }
     if (g_hook_ioctl) {
-        unhook_syscalln(__NR_ioctl, before_ioctl, NULL);
+        fp_unhook_syscalln(__NR_ioctl, before_ioctl, NULL);
         g_hook_ioctl = false;
     }
     if (g_hook_reboot) {
-        unhook_syscalln(__NR_reboot, before_reboot, NULL);
+        fp_unhook_syscalln(__NR_reboot, before_reboot, NULL);
         g_hook_reboot = false;
     }
     if (g_hook_write) {
-        unhook_syscalln(__NR_write, before_write, NULL);
+        fp_unhook_syscalln(__NR_write, before_write, NULL);
         g_hook_write = false;
     }
     if (g_hook_pwrite64) {
-        unhook_syscalln(__NR_pwrite64, before_pwrite64, NULL);
+        fp_unhook_syscalln(__NR_pwrite64, before_pwrite64, NULL);
         g_hook_pwrite64 = false;
     }
 }
