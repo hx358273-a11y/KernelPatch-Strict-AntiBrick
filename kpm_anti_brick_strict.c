@@ -16,13 +16,14 @@
  *    file/inode offsets needed for device checks come from the running
  *    kernel's BTF at module init.  If BTF is unavailable the module stays in
  *    DRYRUN (log-only) mode.
- *  - All user pointers are read with compat_strncpy_from_user() or a kernel
- *    copy helper resolved at init; they are never dereferenced directly.
- *  - Syscall hooks use fp_hook_syscalln() (sys_call_table function-pointer
- *    hooks), never inline hooks.  SukiSU Nova installs Kprobes (BRK) at
- *    syscall handler entries; inline patching would overwrite those
- *    breakpoints.  fp_* only replaces the table entry and calls the original
- *    handler with its entry instructions intact.
+ *  - All user pointers are read with a kernel copy helper resolved at init;
+ *    they are never dereferenced directly.
+ *  - Hooks use hook_wrap() on inner kernel C functions (do_filp_open,
+ *    vfs_ioctl/ksys_ioctl, kernel_restart, vfs_write, do_mknodat), never
+ *    syscall-table hooks.  SukiSU Nova installs Kprobes (BRK) at syscall
+ *    handler entries; both inline and fp syscall hooks still travel through
+ *    kpm_transit4 on this host and crash.  Inner functions avoid those
+ *    entry breakpoints.
  *  - Logs are emitted as one dmesg line with the [KPM_ANTI_BRICK] prefix.
  */
 
@@ -32,6 +33,7 @@
 
 #include <compiler.h>
 #include <kpmodule.h>
+#include <hook.h>
 #include <linux/printk.h>
 #include <linux/kernel.h>
 #include <linux/string.h>
@@ -41,7 +43,6 @@
 #include <linux/kallsyms.h>
 #include <asm/current.h>
 #include <kputils.h>
-#include <syscall.h>
 #include <kbtf.h>
 
 #include <uapi/asm-generic/fcntl.h>
@@ -50,7 +51,7 @@
 #include <uapi/linux/stat.h>
 
 KPM_NAME("kpm_anti_brick_strict");
-KPM_VERSION("1.0.0");
+KPM_VERSION("1.0.1");
 KPM_LICENSE("GPL v2");
 KPM_AUTHOR("zako");
 KPM_DESCRIPTION("Strict anti-brick KPM: block unauthorized partition writes, slot switches and interpreter abuse");
@@ -79,10 +80,6 @@ KPM_DESCRIPTION("Strict anti-brick KPM: block unauthorized partition writes, slo
 #define KP_MISC_CTRL_SIZE       32U
 #define KP_BOOT_CTRL_MAGIC      0x42414342U
 #define KP_BOOT_CTRL_VERSION    1U
-
-#ifndef LINUX_REBOOT_CMD_RESTART2
-#define LINUX_REBOOT_CMD_RESTART2 0xA1B2C3D4U
-#endif
 
 /*
  * Device-number decoding for the kernel's new (2.6+) dev_t encoding.
@@ -149,6 +146,8 @@ static long g_off_file_f_inode = -1;
 static long g_off_file_f_pos = -1;
 static long g_off_inode_i_mode = -1;
 static long g_off_inode_i_rdev = -1;
+static long g_off_filename_name = -1;
+static long g_off_open_flags_open_flag = -1;
 
 static bool g_btf_ok;
 static bool g_ready;                 /* full open/ioctl/name resolution path */
@@ -157,9 +156,11 @@ static bool g_misc_valid;
 static bool g_dryrun = true;         /* safe default: first run is log-only */
 static bool g_map_ready;
 static bool g_selinux_ok;
-static bool g_hook_openat, g_hook_openat2, g_hook_mknodat;
-static bool g_hook_ioctl, g_hook_reboot;
-static bool g_hook_write, g_hook_pwrite64;
+static bool g_hook_open, g_hook_mknodat, g_hook_ioctl, g_hook_reboot, g_hook_write;
+static void *g_fn_do_filp_open, *g_fn_do_mknodat;
+static void *g_fn_vfs_ioctl, *g_fn_ksys_ioctl;
+static void *g_fn_kernel_restart, *g_fn_vfs_write;
+static void *g_ioctl_hook_func, *g_ioctl_hook_before;
 
 static u8  g_misc_ctrl[KP_MISC_CTRL_SIZE];
 static u32 g_misc_prio[4];
@@ -407,6 +408,14 @@ static void kp_init_functions(void)
     p_copy_from_user = (kp_copy_from_user_t)kp_lookup_symbol("_copy_from_user");
     if (!p_copy_from_user)
         p_copy_from_user = (kp_copy_from_user_t)kp_lookup_symbol("copy_from_user");
+
+    /* Inner kernel functions hooked via hook_wrap(), never syscall table hooks. */
+    g_fn_do_filp_open = kp_lookup_symbol("do_filp_open");
+    g_fn_do_mknodat = kp_lookup_symbol("do_mknodat");
+    g_fn_vfs_ioctl = kp_lookup_symbol("vfs_ioctl");
+    g_fn_ksys_ioctl = kp_lookup_symbol("ksys_ioctl");
+    g_fn_kernel_restart = kp_lookup_symbol("kernel_restart");
+    g_fn_vfs_write = kp_lookup_symbol("vfs_write");
 }
 
 static void kp_init_offsets(void)
@@ -419,9 +428,12 @@ static void kp_init_offsets(void)
     g_off_file_f_pos = kp_btf_member_offset("file", "f_pos");
     g_off_inode_i_mode = kp_btf_member_offset("inode", "i_mode");
     g_off_inode_i_rdev = kp_btf_member_offset("inode", "i_rdev");
+    g_off_filename_name = kp_btf_member_offset("filename", "name");
+    g_off_open_flags_open_flag = kp_btf_member_offset("open_flags", "open_flag");
 
     if (g_off_file_f_path < 0 || g_off_file_f_inode < 0 ||
-        g_off_inode_i_mode < 0 || g_off_inode_i_rdev < 0) {
+        g_off_inode_i_mode < 0 || g_off_inode_i_rdev < 0 ||
+        g_off_filename_name < 0 || g_off_open_flags_open_flag < 0) {
         g_btf_ok = false;
     }
 }
@@ -1998,16 +2010,13 @@ static bool kp_write_intent(u64 flags)
 }
 
 /* ------------------------------------------------------------------------- */
-/* Syscall hooks                                                             */
+/* Inner VFS / kernel function hooks                                         */
 /* ------------------------------------------------------------------------- */
 
-static void kp_handle_open(hook_fargs4_t *args, bool openat2)
+static void kp_handle_open_path(hook_fargs4_t *args, int dfd, const char *orig,
+                                u64 flags, bool truncated)
 {
-    int dfd = (int)syscall_argn(args, 0);
-    const char __user *upath = (const char __user *)syscall_argn(args, 1);
-    u64 flags = 0;
     bool write_intent;
-    char orig[KP_PATH_MAX];
     char abs_path[KP_ABS_PATH_MAX];
     u32 dev = 0, mode = 0;
     bool got_file = false;
@@ -2017,46 +2026,22 @@ static void kp_handle_open(hook_fargs4_t *args, bool openat2)
     bool allowed;
     const char *result;
     const char *action;
-    long n;
 
-    if (openat2) {
-        u64 how[3];
-        const void __user *uhow = (const void __user *)syscall_argn(args, 2);
-        if (uhow && p_copy_from_user) {
-            if (p_copy_from_user(how, uhow, sizeof(how)) != 0) return;
-            flags = how[0];
-        } else {
-            /* Be conservative: an unreadable open_how cannot be proven read-only. */
-            flags = O_RDWR;
-        }
-    } else {
-        flags = (u32)syscall_argn(args, 2);
-    }
-
+    if (!orig || !orig[0]) return;
     write_intent = kp_write_intent(flags);
 
-    n = compat_strncpy_from_user(orig, upath, sizeof(orig));
-    if (n <= 0) return;
-    if ((size_t)n >= sizeof(orig)) {
-        orig[sizeof(orig) - 1] = 0;
-        /*
-         * A path longer than the buffer cannot be trusted as a complete
-         * path.  A relative path padded past the limit can still resolve to
-         * a protected node, so conservatively block write opens in ENFORCE
-         * mode and record them in DRYRUN mode.
-         */
-        if (write_intent) {
-            kp_get_proc_info(&pi);
-            if (g_dryrun)
-                kp_log_event("OPEN_WRITE", "DRYRUN", "path-truncated", "unknown",
-                             0, false, orig, &pi);
-            else
-                kp_log_event("OPEN_WRITE", "BLOCK", "path-truncated", "unknown",
-                             0, false, orig, &pi);
-            if (!g_dryrun) {
-                args->ret = (u64)-EPERM;
-                args->skip_origin = 1;
-            }
+    if (truncated) {
+        if (!write_intent) return;
+        kp_get_proc_info(&pi);
+        if (g_dryrun)
+            kp_log_event("OPEN_WRITE", "DRYRUN", "path-truncated", "unknown",
+                         0, false, orig, &pi);
+        else
+            kp_log_event("OPEN_WRITE", "BLOCK", "path-truncated", "unknown",
+                         0, false, orig, &pi);
+        if (!g_dryrun) {
+            args->ret = (u64)-EPERM;
+            args->skip_origin = 1;
         }
         return;
     }
@@ -2116,46 +2101,54 @@ static void kp_handle_open(hook_fargs4_t *args, bool openat2)
     }
 }
 
-static void before_openat(hook_fargs4_t *args, void *udata)
+static void before_do_filp_open(hook_fargs3_t *args, void *udata)
 {
+    int dfd = (int)args->arg0;
+    void *filename = (void *)args->arg1;
+    const void *op = (const void *)args->arg2;
+    const char *name = NULL;
+    u64 flags = O_RDWR;
+    char orig[KP_PATH_MAX];
+    bool truncated = false;
+
     (void)udata;
-    kp_handle_open(args, false);
+    if (!filename) return;
+    if (g_off_open_flags_open_flag >= 0 && op)
+        flags = (u32)*(const int *)((char *)op + g_off_open_flags_open_flag);
+    if (flags & O_PATH) return;
+
+    if (g_off_filename_name < 0) return;
+    name = *(const char * const *)((char *)filename + g_off_filename_name);
+    if (!name) return;
+    if (kp_strlen(name) >= sizeof(orig)) truncated = true;
+    kp_strlcpy(orig, name, sizeof(orig));
+
+    kp_handle_open_path(args, dfd, orig, flags, truncated);
 }
 
-static void before_openat2(hook_fargs4_t *args, void *udata)
+static void kp_handle_mknodat_path(hook_fargs4_t *args, const char *name,
+                                   u32 mode, u32 dev)
 {
-    (void)udata;
-    kp_handle_open(args, true);
-}
-
-static void before_mknodat(hook_fargs4_t *args, void *udata)
-{
-    int dfd = (int)syscall_argn(args, 0);
-    const char __user *upath = (const char __user *)syscall_argn(args, 1);
-    u32 mode = (u32)syscall_argn(args, 2);
-    u32 dev = (u32)syscall_argn(args, 3);
     u32 type = mode & S_IFMT;
     char orig[KP_PATH_MAX];
     char target[KP_MAX_NAME];
     struct proc_info pi;
     const char *result;
     bool allowed;
-    long n;
 
-    (void)udata;
     if (type != S_IFBLK && type != S_IFCHR) return;
 
-    n = compat_strncpy_from_user(orig, upath, sizeof(orig));
-    if (n <= 0 || (size_t)n >= sizeof(orig)) {
+    if (name && kp_strlen(name) < sizeof(orig))
+        kp_strlcpy(orig, name, sizeof(orig));
+    else
         orig[0] = 0;
-    }
+
     if (orig[0]) {
         const char *slash = kp_strrchr(orig, '/');
         kp_strlcpy(target, slash ? slash + 1 : orig, sizeof(target));
     } else {
         kp_strlcpy(target, (type == S_IFBLK) ? "blockdev" : "chardev", sizeof(target));
     }
-    (void)dfd;
 
     kp_get_proc_info(&pi);
     {
@@ -2194,6 +2187,21 @@ static void before_mknodat(hook_fargs4_t *args, void *udata)
     }
 }
 
+static void before_do_mknodat(hook_fargs4_t *args, void *udata)
+{
+    int dfd = (int)args->arg0;
+    void *filename = (void *)args->arg1;
+    u32 mode = (u32)args->arg2;
+    u32 dev = (u32)args->arg3;
+    const char *name = NULL;
+
+    (void)udata;
+    (void)dfd;
+    if (g_off_filename_name >= 0 && filename)
+        name = *(const char * const *)((char *)filename + g_off_filename_name);
+    kp_handle_mknodat_path(args, name, mode, dev);
+}
+
 static bool kp_destructive_ioctl(unsigned int cmd)
 {
     return cmd == (unsigned int)KP_IOCTL_BLKDISCARD ||
@@ -2204,35 +2212,23 @@ static bool kp_destructive_ioctl(unsigned int cmd)
            cmd == (unsigned int)KP_IOCTL_BLKRRPART;
 }
 
-static void before_ioctl(hook_fargs4_t *args, void *udata)
+static void kp_handle_ioctl_file(hook_fargs4_t *args, struct file *f, unsigned int cmd)
 {
-    int fd = (int)syscall_argn(args, 0);
-    unsigned int cmd = (unsigned int)syscall_argn(args, 1);
-    struct file *f;
     u32 dev = 0, mode = 0;
-    char fdpath[64];
+    char fdpath[KP_ABS_PATH_MAX];
     struct target_info ti;
     struct proc_info pi;
     const char *reason = "unknown";
     bool allowed;
     const char *result;
 
-    (void)udata;
     if (!kp_destructive_ioctl(cmd)) return;
-    if (!g_ready || !p_fget) return;
+    if (!g_ready || !f || kp_is_err(f)) return;
 
-    f = p_fget(fd);
-    if (!f || kp_is_err(f)) return;
-
-    if (!kp_file_target(f, &dev, &mode, NULL, 0)) {
-        p_fput(f);
-        return;
-    }
-    p_fput(f);
-
+    if (!kp_file_target(f, &dev, &mode, fdpath, sizeof(fdpath))) return;
+    if (!fdpath[0]) kp_strlcpy(fdpath, "unknown", sizeof(fdpath));
     if (!S_ISBLK(mode) && !S_ISCHR(mode)) return;
 
-    kp_snprintf(fdpath, sizeof(fdpath), "/proc/thread-self/fd/%d", fd);
     if (!kp_classify_target(fdpath, fdpath, NULL,
                             true, dev, mode, &ti)) {
         return;
@@ -2252,6 +2248,27 @@ static void before_ioctl(hook_fargs4_t *args, void *udata)
         args->ret = (u64)-EPERM;
         args->skip_origin = 1;
     }
+}
+
+static void before_vfs_ioctl(hook_fargs4_t *args, void *udata)
+{
+    (void)udata;
+    kp_handle_ioctl_file(args, (struct file *)args->arg0,
+                         (unsigned int)args->arg1);
+}
+
+static void before_ksys_ioctl(hook_fargs4_t *args, void *udata)
+{
+    unsigned int fd = (unsigned int)args->arg0;
+    unsigned int cmd = (unsigned int)args->arg1;
+    struct file *f;
+
+    (void)udata;
+    if (!g_ready || !p_fget) return;
+    f = p_fget(fd);
+    if (!f || kp_is_err(f)) return;
+    kp_handle_ioctl_file(args, f, cmd);
+    p_fput(f);
 }
 
 static bool kp_reboot_arg_is_dangerous(const char *arg)
@@ -2277,30 +2294,23 @@ static bool kp_reboot_arg_is_dangerous(const char *arg)
     return false;
 }
 
-static void before_reboot(hook_fargs4_t *args, void *udata)
+static void before_kernel_restart(hook_fargs1_t *args, void *udata)
 {
-    unsigned int cmd = (unsigned int)syscall_argn(args, 2);
-    const char __user *uarg = (const char __user *)syscall_argn(args, 3);
-    char arg[KP_ARG_MAX];
+    char *arg = (char *)args->arg0;
     struct proc_info pi;
     const char *result;
-    long n;
 
     (void)udata;
-    if (cmd != (unsigned int)LINUX_REBOOT_CMD_RESTART2 || !uarg) return;
-
-    n = compat_strncpy_from_user(arg, uarg, sizeof(arg));
-    if (n <= 0) return;
-    if ((size_t)n >= sizeof(arg)) arg[sizeof(arg) - 1] = 0;
+    if (!arg || !arg[0]) return;
     if (!kp_reboot_arg_is_dangerous(arg)) return;
 
     kp_get_proc_info(&pi);
     result = g_dryrun ? "DRYRUN" : "BLOCK";
     kp_log_event("REBOOT", result, "dangerous-reboot-arg", arg,
-                 0, false, "reboot", &pi);
+                 0, false, "kernel_restart", &pi);
 
     if (!g_dryrun) {
-        args->ret = (u64)-EPERM;
+        args->ret = 0;
         args->skip_origin = 1;
     }
 }
@@ -2469,15 +2479,12 @@ static bool kp_slot_writer_comm(const char *comm)
     return false;
 }
 
-static void kp_handle_write(hook_fargs4_t *args, bool pwrite64)
+static void kp_handle_vfs_write(hook_fargs4_t *args, struct file *f,
+                                const void __user *ubuf, u64 count, void *posp)
 {
-    int fd = (int)syscall_argn(args, 0);
-    const void __user *ubuf = (const void __user *)syscall_argn(args, 1);
-    u64 count = (u64)syscall_argn(args, 2);
     u64 off = 0;
-    struct file *f;
     u32 dev = 0, mode = 0;
-    char fdpath[64];
+    char fdpath[KP_ABS_PATH_MAX];
     u8 new_ctrl[KP_MISC_CTRL_SIZE];
     struct proc_info pi;
     const char *result;
@@ -2486,15 +2493,16 @@ static void kp_handle_write(hook_fargs4_t *args, bool pwrite64)
     bool ota_ok;
     const char *comm;
 
-    if (!g_slot_guard_supported || !p_copy_from_user || !p_fget || g_off_file_f_pos < 0)
+    if (!f || kp_is_err(f)) return;
+    if (!g_slot_guard_supported || !p_copy_from_user || g_off_file_f_pos < 0)
         return;
     if (count != KP_MISC_CTRL_SIZE) return;
 
     comm = get_task_comm(current);
     if (!kp_slot_writer_comm(comm)) return;
 
-    if (pwrite64) {
-        off = (u64)syscall_argn(args, 3);
+    if (posp) {
+        off = (u64)*(loff_t *)posp;
         if (off != KP_MISC_CTRL_OFFSET) return;
     }
 
@@ -2503,27 +2511,15 @@ static void kp_handle_write(hook_fargs4_t *args, bool pwrite64)
         if (!kp_boot_hal_comm(comm)) return;
     }
 
-    f = p_fget(fd);
-    if (!f || kp_is_err(f)) return;
-    if (!kp_file_target(f, &dev, &mode, NULL, 0)) {
-        p_fput(f);
-        return;
-    }
-    if (!S_ISBLK(mode) || !g_misc_dev_known || dev != g_misc_dev) {
-        p_fput(f);
-        return;
-    }
-    if (!pwrite64) {
+    if (!kp_file_target(f, &dev, &mode, fdpath, sizeof(fdpath))) return;
+    if (!S_ISBLK(mode) || !g_misc_dev_known || dev != g_misc_dev) return;
+
+    if (!posp) {
         off = (u64)(*(loff_t *)((char *)f + g_off_file_f_pos));
-        if (off != KP_MISC_CTRL_OFFSET) {
-            p_fput(f);
-            return;
-        }
+        if (off != KP_MISC_CTRL_OFFSET) return;
     }
-    p_fput(f);
 
-    kp_snprintf(fdpath, sizeof(fdpath), "/proc/thread-self/fd/%d", fd);
-
+    if (!fdpath[0]) kp_strlcpy(fdpath, "misc", sizeof(fdpath));
     if (p_copy_from_user(new_ctrl, ubuf, KP_MISC_CTRL_SIZE) != 0) return;
 
     /* Re-initialization of an invalid block: learn the new metadata. */
@@ -2577,16 +2573,12 @@ static void kp_handle_write(hook_fargs4_t *args, bool pwrite64)
     }
 }
 
-static void before_write(hook_fargs4_t *args, void *udata)
+static void before_vfs_write(hook_fargs4_t *args, void *udata)
 {
     (void)udata;
-    kp_handle_write(args, false);
-}
-
-static void before_pwrite64(hook_fargs4_t *args, void *udata)
-{
-    (void)udata;
-    kp_handle_write(args, true);
+    kp_handle_vfs_write(args, (struct file *)args->arg0,
+                        (const void __user *)args->arg1,
+                        (u64)args->arg2, (void *)args->arg3);
 }
 
 /* ------------------------------------------------------------------------- */
@@ -2793,70 +2785,91 @@ static void kp_install_hooks(void)
     hook_err_t e;
 
     /*
-     * Use sys_call_table function-pointer hooks, not inline hooks.  SukiSU
-     * Nova places Kprobes (BRK breakpoints) at syscall handler entries;
-     * patching the handler's first instructions would corrupt those
-     * breakpoints.  fp_* only replaces the table slot and calls the original
-     * handler unchanged.
+     * Hook inner kernel C functions with hook_wrap(), never syscall table
+     * hooks.  SukiSU Nova places Kprobes (BRK) at syscall handler entries;
+     * syscall hooks (inline or fp) still route through kpm_transit4 on this
+     * host and crash.  The inner VFS functions below avoid those entry
+     * breakpoints.
      */
-    e = fp_hook_syscalln(__NR_openat, 4, before_openat, NULL, NULL);
-    if (e == 0) g_hook_openat = true;
-    else pr_err(KPM_TAG " hook openat failed: %d\n", (int)e);
+    if (g_fn_do_filp_open) {
+        e = hook_wrap(g_fn_do_filp_open, 3, (void *)before_do_filp_open, NULL, NULL);
+        if (e == 0) g_hook_open = true;
+        else pr_err(KPM_TAG " hook do_filp_open failed: %d\n", (int)e);
+    } else {
+        pr_err(KPM_TAG " do_filp_open not found\n");
+    }
 
-    e = fp_hook_syscalln(__NR_openat2, 4, before_openat2, NULL, NULL);
-    if (e == 0) g_hook_openat2 = true;
-    else pr_err(KPM_TAG " hook openat2 failed: %d\n", (int)e);
+    if (g_fn_do_mknodat) {
+        e = hook_wrap(g_fn_do_mknodat, 4, (void *)before_do_mknodat, NULL, NULL);
+        if (e == 0) g_hook_mknodat = true;
+        else pr_err(KPM_TAG " hook do_mknodat failed: %d\n", (int)e);
+    } else {
+        pr_err(KPM_TAG " do_mknodat not found; skip mknod hook\n");
+    }
 
-    e = fp_hook_syscalln(__NR_mknodat, 4, before_mknodat, NULL, NULL);
-    if (e == 0) g_hook_mknodat = true;
-    else pr_err(KPM_TAG " hook mknodat failed: %d\n", (int)e);
+    if (g_fn_vfs_ioctl) {
+        e = hook_wrap(g_fn_vfs_ioctl, 3, (void *)before_vfs_ioctl, NULL, NULL);
+        if (e == 0) {
+            g_hook_ioctl = true;
+            g_ioctl_hook_func = g_fn_vfs_ioctl;
+            g_ioctl_hook_before = (void *)before_vfs_ioctl;
+        } else {
+            pr_err(KPM_TAG " hook vfs_ioctl failed: %d\n", (int)e);
+        }
+    }
+    if (!g_hook_ioctl && g_fn_ksys_ioctl) {
+        e = hook_wrap(g_fn_ksys_ioctl, 3, (void *)before_ksys_ioctl, NULL, NULL);
+        if (e == 0) {
+            g_hook_ioctl = true;
+            g_ioctl_hook_func = g_fn_ksys_ioctl;
+            g_ioctl_hook_before = (void *)before_ksys_ioctl;
+        } else {
+            pr_err(KPM_TAG " hook ksys_ioctl failed: %d\n", (int)e);
+        }
+    }
+    if (!g_hook_ioctl)
+        pr_err(KPM_TAG " vfs_ioctl/ksys_ioctl not hooked\n");
 
-    e = fp_hook_syscalln(__NR_ioctl, 3, before_ioctl, NULL, NULL);
-    if (e == 0) g_hook_ioctl = true;
-    else pr_err(KPM_TAG " hook ioctl failed: %d\n", (int)e);
+    if (g_fn_kernel_restart) {
+        e = hook_wrap(g_fn_kernel_restart, 1, (void *)before_kernel_restart, NULL, NULL);
+        if (e == 0) g_hook_reboot = true;
+        else pr_err(KPM_TAG " hook kernel_restart failed: %d\n", (int)e);
+    } else {
+        pr_err(KPM_TAG " kernel_restart not found; skip restart hook\n");
+    }
 
-    e = fp_hook_syscalln(__NR_reboot, 4, before_reboot, NULL, NULL);
-    if (e == 0) g_hook_reboot = true;
-    else pr_err(KPM_TAG " hook reboot failed: %d\n", (int)e);
-
-    e = fp_hook_syscalln(__NR_write, 3, before_write, NULL, NULL);
-    if (e == 0) g_hook_write = true;
-    else pr_err(KPM_TAG " hook write failed: %d\n", (int)e);
-
-    e = fp_hook_syscalln(__NR_pwrite64, 4, before_pwrite64, NULL, NULL);
-    if (e == 0) g_hook_pwrite64 = true;
-    else pr_err(KPM_TAG " hook pwrite64 failed: %d\n", (int)e);
+    if (g_fn_vfs_write) {
+        e = hook_wrap(g_fn_vfs_write, 4, (void *)before_vfs_write, NULL, NULL);
+        if (e == 0) g_hook_write = true;
+        else pr_err(KPM_TAG " hook vfs_write failed: %d\n", (int)e);
+    } else {
+        pr_err(KPM_TAG " vfs_write not found; skip write hook\n");
+    }
 }
 
 static void kp_remove_hooks(void)
 {
-    if (g_hook_openat) {
-        fp_unhook_syscalln(__NR_openat, before_openat, NULL);
-        g_hook_openat = false;
-    }
-    if (g_hook_openat2) {
-        fp_unhook_syscalln(__NR_openat2, before_openat2, NULL);
-        g_hook_openat2 = false;
+    if (g_hook_open) {
+        hook_unwrap(g_fn_do_filp_open, (void *)before_do_filp_open, NULL);
+        g_hook_open = false;
     }
     if (g_hook_mknodat) {
-        fp_unhook_syscalln(__NR_mknodat, before_mknodat, NULL);
+        hook_unwrap(g_fn_do_mknodat, (void *)before_do_mknodat, NULL);
         g_hook_mknodat = false;
     }
     if (g_hook_ioctl) {
-        fp_unhook_syscalln(__NR_ioctl, before_ioctl, NULL);
+        hook_unwrap(g_ioctl_hook_func, g_ioctl_hook_before, NULL);
         g_hook_ioctl = false;
+        g_ioctl_hook_func = NULL;
+        g_ioctl_hook_before = NULL;
     }
     if (g_hook_reboot) {
-        fp_unhook_syscalln(__NR_reboot, before_reboot, NULL);
+        hook_unwrap(g_fn_kernel_restart, (void *)before_kernel_restart, NULL);
         g_hook_reboot = false;
     }
     if (g_hook_write) {
-        fp_unhook_syscalln(__NR_write, before_write, NULL);
+        hook_unwrap(g_fn_vfs_write, (void *)before_vfs_write, NULL);
         g_hook_write = false;
-    }
-    if (g_hook_pwrite64) {
-        fp_unhook_syscalln(__NR_pwrite64, before_pwrite64, NULL);
-        g_hook_pwrite64 = false;
     }
 }
 
@@ -2883,6 +2896,7 @@ static long anti_brick_init(const char *args, const char *event, void *__user re
     g_ready = g_btf_ok && p_filp_open && p_fput && p_d_path && p_fget &&
               g_off_file_f_path >= 0 && g_off_file_f_inode >= 0 &&
               g_off_inode_i_mode >= 0 && g_off_inode_i_rdev >= 0 &&
+              g_off_filename_name >= 0 && g_off_open_flags_open_flag >= 0 &&
               task_struct_offset.pid_offset > 0 &&
               task_struct_offset.comm_offset > 0;
 
@@ -2910,11 +2924,13 @@ static long anti_brick_init(const char *args, const char *event, void *__user re
     pr_info(KPM_TAG
             " loaded: mode=%s btf=%d ready=%d selinux=%d parts=%d map=%d "
             "slot_guard=%d misc_valid=%d load_nonce=%016llx "
-            "hooks(openat=%d openat2=%d mknodat=%d ioctl=%d reboot=%d write=%d pwrite64=%d)\n",
+            "hooks(do_filp_open=%d do_mknodat=%d vfs_ioctl=%d ksys_ioctl=%d kernel_restart=%d vfs_write=%d)\n",
             g_dryrun ? "DRYRUN" : "ENFORCE", g_btf_ok, g_ready, g_selinux_ok,
             g_part_count, g_map_ready, g_slot_guard_supported, g_misc_valid,
-            g_load_nonce, g_hook_openat, g_hook_openat2, g_hook_mknodat,
-            g_hook_ioctl, g_hook_reboot, g_hook_write, g_hook_pwrite64);
+            g_load_nonce, g_hook_open, g_hook_mknodat,
+            (g_hook_ioctl && g_ioctl_hook_func == g_fn_vfs_ioctl),
+            (g_hook_ioctl && g_ioctl_hook_func == g_fn_ksys_ioctl),
+            g_hook_reboot, g_hook_write);
     return 0;
 }
 

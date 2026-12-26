@@ -23,21 +23,23 @@ KernelPatch／Magisk 类 KPM 宿主设计。
 ## 宿主需求
 
 实际拦截需要目前 KernelPatch 提供的 BTF 字段查找 API
-（`kp_btf_available`、`kp_btf_member_offset`）与 function-pointer 系统调用
-Hook API（`fp_hook_syscalln`／`fp_unhook_syscalln`，实际导出
-`fp_wrap_syscalln`／`fp_unwrap_syscalln`）。SukiSU Nova 内置的
-KernelPatch 0.14.0+ 系列已具备。
+（`kp_btf_available`、`kp_btf_member_offset`）与函数包装 Hook API
+（`hook_wrap`／`hook_unwrap`，实际导出 `hook_wrap`／`hook_unwrap_remove`）。
+SukiSU Nova 内置的 KernelPatch 0.14.0+ 系列已具备。
 
-本模块刻意使用 `fp_*` 路径，不使用 inline hook。SukiSU Nova 会在系统调用
-handler 入口设置 Kprobe（BRK 断点）；inline hook 会覆写这些断点，破坏宿主
-的 Kprobe。`fp_*` 只替换 `sys_call_table` 的函数指针，原 handler 入口指令
-保持不变。
+本模块用 `hook_wrap()` 直接挂钩**内核内层 C 函数**：`do_filp_open`、
+`vfs_ioctl`（找不到时退回 `ksys_ioctl`）、`kernel_restart`、`vfs_write`、
+`do_mknodat`。它完全不挂 syscall table，也不使用 `*_hook_syscalln` 或
+`kpm_transit*`。SukiSU Nova 会在 syscall handler 入口设置 Kprobe（BRK）；
+inline 与 fp 的 syscall table hook 在这台宿主上都会走 `kpm_transit4` 而崩溃。
+内层函数路径避开这些入口断点。
 
-若宿主完全没有导出 BTF KPM 符号或 `fp_*` 符号，模块会加载失败；若是运行期
-取不到 BTF 数据，模块仍可加载，但会**强制 DRYRUN**，不会阻挡任何操作。
+若宿主完全没有导出 BTF KPM 符号或 `hook_wrap` 符号，模块会加载失败；若是
+运行期取不到 BTF 数据，模块会**强制 DRYRUN**。部分内核的内层函数符号可能
+不存在；本模块会记录并只跳过该 hook，请检查 `loaded:` 行。
 
 其他 KernelPatch 宿主（例如 APatch 组建）只有在内置的 KernelPatch 同样导出
-BTF KPM 辅助函数与 `fp_*` 系统调用 Hook API 时才能加载。
+BTF KPM 辅助函数与 `hook_wrap` API 时才能加载。
 
 本模块已分别对以下两份原代码验证可编译：
 
@@ -66,20 +68,22 @@ BTF KPM 辅助函数与 `fp_*` 系统调用 Hook API 时才能加载。
 
 ## 防护层次
 
-1. **写入打开**：在 `openat` 与 `openat2` 拦截受保护块设备的写入打开。
-   路径会先通过内核 `O_PATH` 打开解析，再比对 inode 的 `dev_t` 与运行期分区
-   表，因此符号链接、相对路径的 `dfd`、重新创建的节点都无法绕过。
-2. **破坏性区块 ioctl**：`BLKDISCARD`、`BLKSECDISCARD`、`BLKZEROOUT`、
-   `BLKPG`、`BLKRRPART` 会用同一套设备身分比对过滤。
-3. **设备节点创建**：`mknodat` 仅允许 `init`、`ueventd`、`vold` 创建块设备
-   节点。其他行程不得创建块设备，也不得创建指向 `qseecom`／`smcinvoke` 的
-   字符设备；其他字符设备节点允许。
-4. **异常重开机**：通过 `reboot(LINUX_REBOOT_CMD_RESTART2, ...)` 进入
-   EDL／emergency／download 模式，对**所有调用者**（包含 `init`）一律阻挡。
-5. **A/B 槽位中继数据**：在 `write`／`pwrite64` 检查 `misc` 中的
-   bootloader control block。槽位优先权变更、或非目前槽位被修改，除非已打开
-   OTA 窗口，否则阻挡；来自 `post_ota.sh` 或 OTA 窗口的正常
-   `mark-boot-successful` 更新目前槽位成功旗标则允许。
+1. **写入打开**：以 `do_filp_open` hook 拦截受保护块设备的写入打开，涵盖
+   `openat`／`openat2` 与内核 `filp_open`。路径会先通过内核 `O_PATH` 打开
+   解析，再比对 inode 的 `dev_t` 与运行期分区表，因此符号链接、相对路径的
+   `dfd`、重新创建的节点都无法绕过。
+2. **破坏性区块 ioctl**：以 `vfs_ioctl` hook（找不到时退回 `ksys_ioctl`）
+   过滤 `BLKDISCARD`、`BLKSECDISCARD`、`BLKZEROOUT`、`BLKPG`、`BLKRRPART`，
+   使用同一套设备身分比对。
+3. **设备节点创建**：以 `do_mknodat` hook 检查（符号不存在时安全跳过）；仅
+   允许 `init`、`ueventd`、`vold` 创建块设备节点。其他行程不得创建块设备，
+   也不得创建指向 `qseecom`／`smcinvoke` 的字符设备；其他字符设备允许。
+4. **异常重开机**：以 `kernel_restart` hook 检查，任何带 edl／emergency／
+   download 等危险参数的重启，对**所有调用者**（包含 `init`）一律阻挡。
+5. **A/B 槽位中继数据**：以 `vfs_write` hook（涵盖 `write`／`pwrite64`）
+   检查 `misc` 中的 bootloader control block。槽位优先权变更、或非目前槽位
+   被修改，除非已打开 OTA 窗口，否则阻挡；来自 `post_ota.sh` 或 OTA 窗口的
+   正常 `mark-boot-successful` 更新目前槽位成功旗标则允许。
 6. **TrustZone 访问**：`/dev/qseecom` 与 `/dev/smcinvoke` 仅允许
    keymaster／keymint／gatekeeper／指纹／DRM HAL，受信任的厂商 TEE／QSEECom
    daemon（`qseecomd`、`teed`、`smcinvoke`），以及直接打开节点的
@@ -275,8 +279,9 @@ KernelPatch patch 与上游 KernelPatch 建置。
 ## 信任前请先验证
 
 1. 备份 `boot`、`init_boot`、`vbmeta`、`modemst1`、`modemst2`、`persist`。
-2. 以 DRYRUN 模式加载，检查 `status`，并确认 load 行的 `hooks(...)` 全为 1，
-   dmesg 没有 `Unexpected kernel BRK exception`。
+2. 以 DRYRUN 模式加载，检查 `status`，并确认 load 行的所需 hooks 为 1
+   （ioctl 的 `vfs_ioctl`／`ksys_ioctl` 其中一个为 1），dmesg 没有
+   `Unexpected kernel BRK exception`。
 3. 尝试无害的受保护写入（例如唯读打开 `boot` 不应被挡；从 Root Shell 以
    `O_RDWR` 打开应被记录为 DRYRUN）。
 4. 确认 partition map 与 readiness 都正常后，再切换为 `enforce`。
@@ -286,16 +291,17 @@ KernelPatch patch 与上游 KernelPatch 建置。
 
 完整清单见 [docs/SPEC_ZH-TW.md](docs/SPEC_ZH-TW.md)。重要项目：
 
-* 未拦截 32 比特 compat syscall、`open_by_handle_at`、io_uring、`writev`／
-  `pwritev`，也未拦截挂载后的文件系统层写入。
-* 本模块使用 `fp_hook_syscalln`／`sys_call_table`。宿主缺少 fp 符号时会加载
-  失败；若 fp hook 本身失败，模块仍会加载，但 `loaded:` 行的
-  `hooks(...)=0`，不会拦截任何操作。切换 `mode enforce` 前请先确认 hook 旗标。
+* Hook 位于内层 VFS 函数而非 syscall 入口：compat 路径可能绕过；
+  `open_by_handle_at`、`writev`／`pwritev`、mmap、挂载后文件系统层写入未涵盖，
+  部分 io_uring opcode 路径也可能绕过内层 hook。
+* 本模块使用 `hook_wrap`。宿主缺少 BTF 或 `hook_wrap` 符号时会加载失败；
+  若目标符号不存在或 `hook_wrap` 失败，该 hook 会被跳过，`loaded:` 行显示 0。
+  切换 `mode enforce` 前请先确认 hook 旗标。
 * 检查与原始 open 是两个阶段；能在那之间竞速替换路径的 Root 行程，不在
   保证范围内。
-* Hook 是全系统的：每次 `openat`／`openat2` 都会拷贝路径，每次写入打开多做
-  一次 `O_PATH` 解析，每次 `write`／`pwrite64` 都会做快速 32-byte 计数检查。
-  对大量打开／写入的工作负载会增加开销。
+* Hook 是全系统的：每次 `do_filp_open` 写入打开会多做一次 `O_PATH` 解析，
+  每次 `vfs_write` 会做快速 32-byte 计数检查，每次 `vfs_ioctl` 会检查破坏性
+  指令。对大量打开／写入／ioctl 的工作负载会增加开销。
 * SELinux context 为尽力而为（procfs／`security_getprocattr`）；读不到时多数
   行程仍会用路径／UID 判断，并把字段记录为 `unknown`。`system_server` 因为
   运行档与其他 App 共用，必须取得已知 context。

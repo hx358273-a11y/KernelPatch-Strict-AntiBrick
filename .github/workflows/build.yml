@@ -56,12 +56,12 @@ jobs:
             echo "unexpected compiler runtime dependency in KPM" >&2
             exit 1
           fi
-          if aarch64-linux-gnu-nm -u kpm_anti_brick_strict.o | grep -E ' (hook_syscalln|unhook_syscalln|inline_wrap_syscalln|inline_unwrap_syscalln)$'; then
-            echo "inline/legacy syscall hook dependency found in KPM" >&2
+          if aarch64-linux-gnu-nm -u kpm_anti_brick_strict.o | grep -E ' (hook_syscalln|unhook_syscalln|fp_wrap_syscalln|fp_unwrap_syscalln|inline_wrap_syscalln|inline_unwrap_syscalln)$'; then
+            echo "syscall-table hook dependency found in KPM; must use hook_wrap" >&2
             exit 1
           fi
-          aarch64-linux-gnu-nm -u kpm_anti_brick_strict.o | grep -q ' fp_wrap_syscalln$'
-          aarch64-linux-gnu-nm -u kpm_anti_brick_strict.o | grep -q ' fp_unwrap_syscalln$'
+          aarch64-linux-gnu-nm -u kpm_anti_brick_strict.o | grep -q ' hook_wrap$'
+          aarch64-linux-gnu-nm -u kpm_anti_brick_strict.o | grep -q ' hook_unwrap_remove$'
 
       - name: Upload KPM artifact
         uses: actions/upload-artifact@v4

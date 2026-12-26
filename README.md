@@ -23,24 +23,26 @@ Detailed design and function mapping: [docs/SPEC_ZH-TW.md](docs/SPEC_ZH-TW.md)
 ## Required host
 
 Enforcement needs the BTF-based field lookup API exported by current
-KernelPatch (`kp_btf_available`, `kp_btf_member_offset`) and the
-function-pointer syscall hook API (`fp_hook_syscalln` / `fp_unhook_syscalln`,
-backed by exported `fp_wrap_syscalln` / `fp_unwrap_syscalln`).  This is present
-in SukiSU Nova's bundled KernelPatch 0.14.0+ line.
+KernelPatch (`kp_btf_available`, `kp_btf_member_offset`) and the function
+wrapper hook API (`hook_wrap` / `hook_unwrap`, with exported `hook_wrap` and
+`hook_unwrap_remove`).  This is present in SukiSU Nova's bundled KernelPatch
+0.14.0+ line.
 
-The module deliberately uses the `fp_*` path, not inline hooks.  SukiSU Nova
-installs Kprobes (BRK breakpoints) at syscall handler entries; an inline hook
-would overwrite those breakpoints.  The `fp_*` implementation only replaces the
-`sys_call_table` function-pointer entries and calls the original handler with
-its entry instructions intact.
+The module hooks **inner kernel C functions** with `hook_wrap()`:
+`do_filp_open`, `vfs_ioctl` (fallback `ksys_ioctl`), `kernel_restart`,
+`vfs_write`, and `do_mknodat`.  It never hooks syscall-table entries or uses
+`*_hook_syscalln`/`kpm_transit*`.  SukiSU Nova places Kprobes (BRK breakpoints)
+at syscall handler entries; both inline and fp syscall-table hooks still enter
+`kpm_transit4` on this host and crash.  Hooking the inner functions avoids
+those entry breakpoints.
 
-If the host lacks the BTF KPM symbols or the `fp_*` symbols entirely, the module
-fails to load; if BTF data is unavailable at runtime, the module loads but
-**forces DRYRUN** and will not block anything.
+If the host lacks the BTF KPM symbols or `hook_wrap` symbols, the module fails
+to load.  If BTF data is unavailable at runtime, it **forces DRYRUN**.  Target
+inner-function symbols may be missing on some kernels; the module logs and
+skips only that hook.  Always check the `loaded:` line.
 
 Other KernelPatch hosts (for example APatch builds) work only when their
-bundled KernelPatch exposes the same BTF KPM helpers and `fp_*` syscall hook
-API.
+bundled KernelPatch exposes the same BTF KPM helpers and `hook_wrap` API.
 
 The module was checked against the current source of both:
 
@@ -69,25 +71,28 @@ opened inode.  Substring matching is not used, so `sda` never matches
 
 ## Protection layers
 
-1. **Write opens** of protected block devices are checked on `openat` and
-   `openat2`.  The path is resolved through a kernel `O_PATH` open and the
-   resulting inode's `dev_t` is compared against the runtime partition table,
-   so symlinks, relative `openat` directory fds and re-created nodes do not
+1. **Write opens** of protected block devices are checked by hooking
+   `do_filp_open`, which covers `openat`/`openat2` and kernel `filp_open`.
+   The path is resolved through a kernel `O_PATH` open and the resulting
+   inode's `dev_t` is compared against the runtime partition table, so
+   symlinks, relative `openat` directory fds and re-created nodes do not
    bypass the check.
 2. **Destructive block ioctls** (`BLKDISCARD`, `BLKSECDISCARD`, `BLKZEROOUT`,
-   `BLKPG`, `BLKRRPART`) are filtered by the same device identity check.
-3. **Device node creation** via `mknodat`: only `init`, `ueventd` and `vold`
-   may create block-device nodes.  Other processes may not create block
-   devices or character devices that point at `qseecom`/`smcinvoke`; other
+   `BLKPG`, `BLKRRPART`) are filtered by hooking `vfs_ioctl` (falling back to
+   `ksys_ioctl`) and the same device identity check.
+3. **Device node creation** is checked by hooking `do_mknodat` (skipped safely
+   if that symbol is unavailable): only `init`, `ueventd` and `vold` may
+   create block-device nodes.  Other processes may not create block devices
+   or character devices that point at `qseecom`/`smcinvoke`; other
    character-device nodes are allowed.
-4. **Abnormal reboot** into EDL / emergency / download modes through
-   `reboot(LINUX_REBOOT_CMD_RESTART2, ...)` is blocked for every caller,
-   including `init`.
+4. **Abnormal reboot** into EDL / emergency / download modes is checked by
+   hooking `kernel_restart`; any dangerous command string is blocked for every
+   caller, including `init`.
 5. **A/B slot metadata** in the `misc` bootloader control block is inspected
-   on `write` / `pwrite64`.  A change of slot priority, or a change to a
-   non-active slot, is blocked unless an OTA window is armed.  A normal
-   `mark-boot-successful` update of the active slot is allowed when it comes
-   from `post_ota.sh` or an armed OTA window.
+   by hooking `vfs_write` (covering `write`/`pwrite64`).  A change of slot
+   priority, or a change to a non-active slot, is blocked unless an OTA window
+   is armed.  A normal `mark-boot-successful` update of the active slot is
+   allowed when it comes from `post_ota.sh` or an armed OTA window.
 6. **TrustZone access** to `/dev/qseecom` and `/dev/smcinvoke` is limited to
    the keymaster/keymint/gatekeeper/fingerprint/DRM HALs, trusted vendor
    TEE/QSEECom daemons (`qseecomd`, `teed`, `smcinvoke`), and
@@ -299,8 +304,9 @@ builds against both the SukiSU KernelPatch patch and upstream KernelPatch.
 ## Verify before trusting
 
 1. Back up `boot`, `init_boot`, `vbmeta`, `modemst1`, `modemst2`, `persist`.
-2. Load in DRYRUN mode, check `status`, and confirm the load line's
-   `hooks(...)` are all 1 with no `Unexpected kernel BRK exception` in dmesg.
+2. Load in DRYRUN mode, check `status`, and confirm the expected hooks in the
+   `loaded:` line are 1 (the ioctl pair may show either `vfs_ioctl` or
+   `ksys_ioctl`), with no `Unexpected kernel BRK exception` in dmesg.
 3. Try harmless protected writes (for example, open `boot` read-only must not
    block; opening it `O_RDWR` from a root shell should be logged as DRYRUN).
 4. Switch to `enforce` only after the map and readiness report is healthy.
@@ -312,18 +318,20 @@ builds against both the SukiSU KernelPatch patch and upstream KernelPatch.
 See [docs/SPEC_ZH-TW.md](docs/SPEC_ZH-TW.md) for the full list.  Important
 items:
 
-* No 32-bit compat syscall hooks; no `open_by_handle_at`, io_uring, `writev` /
-  `pwritev`, or mount/filesystem-level writes.
-* The module uses `fp_hook_syscalln`/`sys_call_table`.  If the host lacks the
-  fp symbols, loading fails; if the fp hook itself fails, the module loads but
-  the `loaded:` line will show `hooks(...)=0` and nothing is blocked.  Always
-  check the hook flags before trusting `mode enforce`.
+* Hooks are at inner VFS functions, not syscall entry points: compat-specific
+  paths may bypass; `open_by_handle_at`, `writev`/`pwritev`, mmap, and
+  mount/filesystem-level writes are not covered.  Some io_uring opcode paths
+  may also bypass the inner hooks.
+* The module uses `hook_wrap`.  If the host lacks the BTF or `hook_wrap`
+  symbols, loading fails.  If a target symbol is missing or `hook_wrap` fails,
+  that hook is skipped and the `loaded:` line shows it as 0; always check the
+  hook flags before trusting `mode enforce`.
 * The check and the original open are separate; a root process that races the
   path between them is outside the guarantee.
-* The hooks are system-wide: every `openat`/`openat2` copies the path, every
-  write open does an extra `O_PATH` resolution, and every `write`/`pwrite64`
-  has a fast 32-byte count check.  This adds overhead for open/write-heavy
-  workloads.
+* The hooks are system-wide: every `do_filp_open` write open does an extra
+  `O_PATH` resolution, every `vfs_write` has a fast 32-byte count check, and
+  every `vfs_ioctl` is checked for destructive commands.  This adds overhead
+  for open/write/ioctl-heavy workloads.
 * SELinux context is best-effort (procfs / `security_getprocattr`); if it
   cannot be read, path/UID checks remain and the field is logged as `unknown`.
 * Whole-disk and GPT writes are blocked by the device check, but vendor-specific

@@ -31,14 +31,14 @@
    pid／comm 使用 KernelPatch 匯出的 `task_struct_offset`；`file`／`inode`
    與裝置檢查所需的偏移由執行期 BTF 取得。取不到時不猜測、不硬編，而是停止
    攔截並維持 DRYRUN。
-4. 所有使用者指標都以 `compat_strncpy_from_user()` 或
-   `_copy_from_user`／`copy_from_user` 讀取，不直接 Dereference。
-5. 本模組使用 KernelPatch 的 function-pointer syscall hook API：
-   `fp_hook_syscalln()`／`fp_unhook_syscalln()`（實際匯出
-   `fp_wrap_syscalln`／`fp_unwrap_syscalln`），不使用 `hook_syscalln()`／
-   inline hook。SukiSU Nova 會在 syscall handler 入口設置 Kprobe（BRK）；
-   inline hook 改寫入口指令會破壞斷點，`fp_*` 只改 `sys_call_table` 的
-   函數指標，保留原函數入口。
+4. 所有使用者指標都以 `_copy_from_user`／`copy_from_user` 讀取，不直接
+   Dereference；使用者空間輸出用 `compat_copy_to_user()`。
+5. 本模組使用 KernelPatch 的 `hook_wrap()` 掛鉤**核心內層 C 函數**：
+   `do_filp_open`、`vfs_ioctl`（退回 `ksys_ioctl`）、`kernel_restart`、
+   `vfs_write`、`do_mknodat`。它不使用 syscall table、`*_hook_syscalln` 或
+   `kpm_transit*`。SukiSU Nova 會在 syscall handler 入口設置 Kprobe（BRK）；
+   inline 與 fp 的 syscall table hook 在這台宿主上都會走 `kpm_transit4` 而
+   崩潰；內層函式路徑避開這些入口斷點。
 
 ---
 
@@ -86,11 +86,11 @@
 本體、子命令、目標分區與父行程鏈。
 
 **系統呼叫入口 Kprobe**：SukiSU Nova 會在 `openat`／`ioctl`／`write` 等
-4 參數 syscall handler 入口設置 Kprobe（BRK 斷點）。inline hook 會改寫
-handler 開頭指令，破壞宿主 Kprobe，造成
-`Unexpected kernel BRK exception at EL1`。本模組因此使用
-`fp_hook_syscalln()` 替換 `sys_call_table` 的函數指標，原 handler 入口
-與 Kprobe 保持完整。
+4 參數 syscall handler 入口設置 Kprobe（BRK 斷點）。inline 與 fp 的
+syscall table hook 都會進入 `kpm_transit4`，並在該宿主上造成
+`Unexpected kernel BRK exception at EL1`。本模組因此完全不掛 syscall
+table，改用 `hook_wrap()` 直接掛鉤 `do_filp_open`、`vfs_ioctl`／
+`ksys_ioctl`、`kernel_restart`、`vfs_write`、`do_mknodat` 等內層 C 函數。
 
 ### 1.3 KPM 載入時序（重要）
 
@@ -135,37 +135,43 @@ handler 開頭指令，破壞宿主 Kprobe，造成
 
 ---
 
-## 2. 系統呼叫 Hook 清單
+## 2. 核心內層函式 Hook 清單
 
-| 系統呼叫 | 回呼函式 | 用途 |
+本模組以 `hook_wrap()` 掛鉤內層 C 函數，**不使用 syscall table**、任何
+`*_hook_syscalln` 或 `kpm_transit*`。
+
+| 內層函式 | 回呼函式 | 用途 |
 |---|---|---|
-| `__NR_openat` | `before_openat()` | 解析路徑，比對 inode `dev_t`，阻擋未授權的受保護分區寫入開啟 |
-| `__NR_openat2` | `before_openat2()` | 讀取 `struct open_how.flags` 後，走同一套 open 檢查 |
-| `__NR_mknodat` | `before_mknodat()` | 非白名單行程不得建立塊裝置；字元裝置僅阻擋指向 `qseecom`／`smcinvoke` 者 |
-| `__NR_ioctl` | `before_ioctl()` | 阻擋受保護分區上的 `BLKDISCARD`、`BLKSECDISCARD`、`BLKZEROOUT`、`BLKPG`、`BLKRRPART` |
-| `__NR_reboot` | `before_reboot()` | 阻擋 `LINUX_REBOOT_CMD_RESTART2` 帶入 `edl`／`emergency`／`sahara`／`9008`／`download` |
-| `__NR_write` | `before_write()` | 檢查 `misc` bootloader_control 的槽位中繼資料寫入 |
-| `__NR_pwrite64` | `before_pwrite64()` | 同上，使用 `pwrite64` 的 offset 參數 |
+| `do_filp_open` | `before_do_filp_open()` | 讀取 `struct filename.name` 與 `struct open_flags.open_flag`，涵蓋 `openat`／`openat2` 與核心 `filp_open`；阻擋未授權的受保護分區寫入開啟與 qseecom 存取 |
+| `vfs_ioctl`（找不到時退回 `ksys_ioctl`） | `before_vfs_ioctl()`／`before_ksys_ioctl()` | 阻擋受保護分區上的 `BLKDISCARD`、`BLKSECDISCARD`、`BLKZEROOUT`、`BLKPG`、`BLKRRPART` |
+| `kernel_restart` | `before_kernel_restart()` | 阻擋帶 `edl`／`emergency`／`sahara`／`9008`／`download` 參數的重啟 |
+| `vfs_write` | `before_vfs_write()` | 檢查 `misc` bootloader_control 的槽位中繼資料寫入（涵蓋 `write`／`pwrite64`） |
+| `do_mknodat` | `before_do_mknodat()` | 非白名單行程不得建立塊裝置；字元裝置僅阻擋指向 `qseecom`／`smcinvoke` 者（符號缺失時安全跳過） |
 
 實作細節：
 
-* `openat`／`openat2` 先以 `filp_open(abs_path, O_PATH | O_CLOEXEC, 0)` 取得
-  實際 inode，再讀取 `inode->i_mode` 與 `inode->i_rdev`，與執行期分區表
-  `g_parts[]` 比對。
+* `do_filp_open` 的 `filename` 是 `struct filename *`；本模組以 BTF 取得
+  `filename.name` 偏移讀出 kernel 路徑，並以 BTF 取得
+  `open_flags.open_flag` 偏移讀出 flags。兩者取不到時 BTF 檢查失敗並強制
+  DRYRUN。
+* 路徑會先透過 `filp_open(abs_path, O_PATH | O_CLOEXEC, 0)` 取得實際 inode，
+  再讀取 `inode->i_mode` 與 `inode->i_rdev`，與執行期分區表 `g_parts[]` 比對。
+  這個內部 O_PATH 開啟會被同一個 `do_filp_open` hook 認出 `O_PATH` 並直接
+  跳過，避免遞迴。
 * 相對路徑會先轉成
   `/proc/thread-self/cwd/<path>` 或
-  `/proc/thread-self/fd/<dfd>/<path>`，確保 `openat` 的目錄 fd 與核心解析
-  一致。
+  `/proc/thread-self/fd/<dfd>/<path>`，確保 `dfd` 與核心解析一致。
 * 空路徑、超過 512 位元組的路徑、讀取失敗的路徑不會被當成完整路徑。
   寫入開啟若路徑被截斷，會在 ENFORCE 模式保守地阻擋（DRYRUN 只記錄），
   避免用填充字元讓相對路徑繞過檢查；唯讀開啟則忽略該事件。
-* `openat2` 的 `open_how` 以 `_copy_from_user`／`copy_from_user` 讀取；取不到
-  時以保守的 `O_RDWR` 處理。
-* Hook 以 `fp_hook_syscalln()` 安裝，於 `anti_brick_exit()` 以
-  `fp_unhook_syscalln()` 解除。它只替換 `sys_call_table` 的函數指標，
-  不改寫原函數入口；避免與 SukiSU Nova 的 Kprobe（BRK）衝突。
+* `open_flags.open_flag` 讀不到時以保守的 `O_RDWR` 處理；`O_PATH` 完全跳過
+  檢查（O_PATH 不會寫入）。
+* Hook 以 `hook_wrap()` 安裝，於 `anti_brick_exit()` 以 `hook_unwrap()`
+  （實際呼叫 `hook_unwrap_remove()`）解除。`do_mknodat`、`vfs_write`、
+  `vfs_ioctl`/`ksys_ioctl`、`kernel_restart` 或 `do_filp_open` 任一符號不存在
+  時會記錄並只跳過該 hook；`loaded:` 行的 `hooks(...)` 會顯示實際狀態。
 
-未攔截的相關 syscall 列於第 11 節。
+未涵蓋的相關路徑列於第 11 節。
 
 ---
 
@@ -367,8 +373,8 @@ Boot control HAL 在正常開機時也需要寫入 `misc`（`markBootSuccessful`
 兩層：
 
 1. open 檢查：boot HAL 允許開啟 `misc`；其他行程依白名單。
-2. 寫入內容檢查：在 `write`／`pwrite64` 攔截 offset `2048`、長度 `32` 的
-   `struct bootloader_control` 寫入。
+2. 寫入內容檢查：在 `vfs_write` hook 攔截 offset `2048`、長度 `32` 的
+   `struct bootloader_control` 寫入（涵蓋 `write`／`pwrite64`）。
 
 ### 6.2 結構與 offset
 
@@ -434,15 +440,15 @@ Boot control HAL 在正常開機時也需要寫入 `misc`（`markBootSuccessful`
 | 手法 | 本模組處理 |
 |---|---|
 | `ln -s` 到 `/dev/block/by-name/boot` | `filp_open(O_PATH)` 跟隨連結，取得實際 inode 的 `dev_t` 後比對 |
-| `mknod` 自建裝置節點 | `before_mknodat()`：非白名單不得建立 `S_IFBLK`；`S_IFCHR` 僅阻擋指向 `qseecom`／`smcinvoke` 者 |
-| `openat` 相對路徑 | 轉成 `/proc/thread-self/cwd/...` 或 `/proc/thread-self/fd/<dfd>/...` 後解析 |
-| `openat2` | 讀取 `open_how.flags` 後走同一套檢查 |
+| `mknod` 自建裝置節點 | `before_do_mknodat()`：非白名單不得建立 `S_IFBLK`；`S_IFCHR` 僅阻擋指向 `qseecom`／`smcinvoke` 者 |
+| `openat` 相對路徑 | `do_filp_open` 從 `filename.name` 取得路徑，轉成 `/proc/thread-self/cwd/...` 或 `/proc/thread-self/fd/<dfd>/...` 後解析 |
+| `openat2` | `do_filp_open` 讀取 `open_flags.open_flag` 後走同一套檢查 |
 | 整顆磁碟／GPT 覆寫 | 保護 `sda`…`sdh`、`mmcblk0`、`pgpt`、`sgpt`，並阻擋 `BLKPG`／`BLKRRPART` |
-| `BLKDISCARD`／`BLKSECDISCARD`／`BLKZEROOUT` | `before_ioctl()` 檢查 fd 的 inode 是否為受保護裝置 |
-| `reboot edl` | `before_reboot()` 阻擋 restart2 的危險參數，含 init 呼叫 |
+| `BLKDISCARD`／`BLKSECDISCARD`／`BLKZEROOUT` | `before_vfs_ioctl()`（退回 `before_ksys_ioctl()`）檢查 file 的 inode 是否為受保護裝置 |
+| `reboot edl` | `before_kernel_restart()` 阻擋危險參數，含 init 呼叫 |
 | `/dev/qseecom`、`/dev/smcinvoke` | 非白名單的寫入開啟（含符號連結）以 `dev_t` 阻擋；合法加密 HAL／TEE daemon 放行；以 ioctl 重新上鎖的路徑在 open 階段被擋 |
 | `bootctl set-active-boot-slot` | open 階段要求 UID 0，且需 OTA 視窗或 ksud -u 父行程 |
-| Boot control HAL `setActiveBootSlot` | `write`／`pwrite64` 的 `misc` 中繼資料檢查阻擋 priority 變更 |
+| Boot control HAL `setActiveBootSlot` | `vfs_write` 的 `misc` 中繼資料檢查阻擋 priority 變更 |
 | 模組腳本 `customize.sh`／`post-fs-data.sh`／`service.sh` | Shell／直譯器不在白名單；ksud 例外要求管理器祖先或 `arm boot`，且祖先 cmdline 含模組腳本路徑或 `ksud module` 時拒絕 |
 
 ---
@@ -469,9 +475,9 @@ path=... uid=... pid=... ppid=... comm=... exe=... chain=... selinux=...
   `slot-meta-change`（阻擋或 DRYRUN）、`boot-hal-reinit`（學習新結構）。
 * 序列號以 `__atomic_add_fetch()` 遞增，因為 hook 可能並行執行。
 * 取不到的欄位寫 `unknown`。
-* `openat`／`openat2`／`mknodat` 的 `path` 是呼叫者傳入的路徑；`ioctl` 與
-  `misc` 槽位寫入本身沒有路徑參數，`path` 欄位使用
-  `/proc/thread-self/fd/<fd>`，分區由 `target`／`dev` 欄位標示。
+* `do_filp_open`／`do_mknodat` 的 `path` 是 `struct filename.name`；`vfs_ioctl`
+  與 `vfs_write` 使用 file 的 `d_path` 解析結果，分區由 `target`／`dev`
+  欄位標示；取不到時寫 `unknown`。
 * 日誌緩衝區為 1024 bytes；各欄位在輸出前會截斷，以維持單行。欄位中的
   控制字元（包含換行、Tab）會替換為 `?`，防止路徑或 comm 偽造日誌行。
 * 不在 hook 中直接寫檔案。
@@ -523,9 +529,9 @@ path=... uid=... pid=... ppid=... comm=... exe=... chain=... selinux=...
 * 安裝 `gcc-aarch64-linux-gnu` 與 `make`。
 * 執行 `sh -n kpm_antibrick_log.sh`。
 * 編譯 KPM。
-* 驗證 KPM 不含 compiler runtime（`memset`／`memcpy`）依賴，並確認 syscall
-  hook 使用 `fp_wrap_syscalln`／`fp_unwrap_syscalln`，不含
-  `hook_syscalln`／inline hook 依賴。
+* 驗證 KPM 不含 compiler runtime（`memset`／`memcpy`）依賴；拒絕任何
+  `*_hook_syscalln`／`fp_wrap_syscalln`／`inline_wrap_syscalln` 依賴，並要求
+  `hook_wrap`／`hook_unwrap_remove`。
 * 上傳 artifact。
 * 在 tag 推送時建立 Release（僅 SukiSU 組建）。
 
@@ -543,18 +549,18 @@ path=... uid=... pid=... ppid=... comm=... exe=... chain=... selinux=...
 | boot-patch 一次性例外 | `kp_boot_subcommand()`、`kp_ksud_boot_target()`、`kp_ancestor_is_manager()`、`kp_manager_pkg_name()`、`kp_boot_arm_active()` |
 | 完整分區清單 | `g_part_defs[]` |
 | A/B 槽位比對 | `kp_part_add()`、`kp_classify_target()`、`kp_name_has_suffix()` |
-| GPT／整顆磁碟 | `CAT_DISK` 條目、`before_openat()`、`before_ioctl()` |
-| 防純 Shell 回鎖 BL | `CAT_MISC` 保護、`before_openat()`、`kp_is_crypto_hal_path()` |
+| GPT／整顆磁碟 | `CAT_DISK` 條目、`before_do_filp_open()`、`before_vfs_ioctl()` |
+| 防純 Shell 回鎖 BL | `CAT_MISC` 保護、`before_do_filp_open()`、`kp_is_crypto_hal_path()` |
 | qseecom／smcinvoke 限制 | `CAT_CHAR`、`kp_classify_target()`、`kp_is_crypto_hal_path()`、`kp_is_tee_daemon_path()`、`kp_is_keystore_daemon_path()`、`kp_ctx_tee()` |
 | 符號連結繞過 | `kp_open_target()`、`kp_file_target()`、inode `i_rdev` |
-| openat2 | `before_openat2()`、`kp_handle_open()` |
-| syscall hook 方式 | `fp_hook_syscalln()`、`fp_unhook_syscalln()`、`sys_call_table` |
-| 自建設備節點 | `before_mknodat()`、`kp_mknod_allowed()` |
-| 破壞性 ioctl | `before_ioctl()`、`kp_destructive_ioctl()` |
-| 異常 reboot | `before_reboot()`、`kp_reboot_arg_is_dangerous()` |
-| 槽位切換（HAL／bootctl） | `kp_misc_meta_ok()`、`kp_handle_write()`、`kp_is_bootctl_path()`、`kp_parent_is_ksud_ota()`、`kp_parent_is_post_ota_script()` |
+| open／openat2 | `before_do_filp_open()`、`kp_handle_open_path()` |
+| hook 方式 | `hook_wrap()`、`hook_unwrap_remove()`、`kallsyms_lookup_name()`（內層 C 函式） |
+| 自建設備節點 | `before_do_mknodat()`、`kp_handle_mknodat_path()`、`kp_mknod_allowed()` |
+| 破壞性 ioctl | `before_vfs_ioctl()`／`before_ksys_ioctl()`、`kp_handle_ioctl_file()`、`kp_destructive_ioctl()` |
+| 異常 reboot | `before_kernel_restart()`、`kp_reboot_arg_is_dangerous()` |
+| 槽位切換（HAL／bootctl） | `kp_misc_meta_ok()`、`before_vfs_write()`、`kp_handle_vfs_write()`、`kp_is_bootctl_path()`、`kp_parent_is_ksud_ota()`、`kp_parent_is_post_ota_script()` |
 | BTF 相容性 | `kp_init_offsets()`、`kp_btf_member_offset()`、`kp_file_target()` |
-| 使用者指標安全 | `compat_strncpy_from_user()`、`p_copy_from_user` |
+| 使用者指標安全 | `p_copy_from_user`、`compat_copy_to_user` |
 | DRYRUN | `g_dryrun`、`anti_brick_init()`、`anti_brick_control0()` |
 | 核心日誌 | `kp_log_event()`、`kp_appendf()`、`kp_snprintf()` |
 | 本地時間日誌腳本 | `kpm_antibrick_log.sh` |
@@ -569,27 +575,29 @@ path=... uid=... pid=... ppid=... comm=... exe=... chain=... selinux=...
 
 以下項目**未實作**或只有部分防護，請勿假設已完成：
 
-1. **32 位元 compat syscall**：未 hook `compat_openat`、`compat_openat2`、
-   `compat_mknodat`、`compat_ioctl`、`compat_reboot`。32 位元 App 可能透過
-   compat 路徑繞過。另外也沒有攔截對受保護塊裝置的 `mmap` 寫入。
-2. **open_by_handle_at**：未 hook。Root 程式可用 file handle 開啟裝置。
-3. **io_uring**：未 hook。`IORING_OP_OPENAT` 等可能繞過 syscall hook。
-4. **writev／pwritev／pwritev2**：未 hook。`misc` 槽位中繼資料守衛只攔截
-   `write` 與 `pwrite64`；其他行程若已持有 `misc` fd，可能用向量寫入。
-5. **繼承 fd**：除了 `misc` 槽位中繼資料守衛之外，沒有對所有 `write` 檢查
-   fd。惡意行程若在模組載入前已取得受保護分區 fd，可能繞過 open 檢查。
-   此外，`misc` 槽位中繼資料守衛以 comm 快速過濾常見寫入者（init、vold、
-   update_engine、bootctl、shell、直譯器等）；若某行程持有繼承的 misc fd 但
-   comm 不在清單中，該守衛不會檢查它。此守衛也只檢查 `count == 32` 且
-   offset 2048 的完整結構寫入；已持有 misc fd 的行程可用其他長度或 offset
-   的部分寫入改動 BCB／優先權，這些部分寫入不會被此守衛攔截，仍依賴 open
-   檢查。
+1. **32 位元 compat 與入口覆蓋**：Hook 位於內層 VFS 函數，不是 syscall
+   入口；32 位元 App 的 compat 路徑可能部分繞過。對受保護塊裝置的 `mmap`
+   寫入也沒有攔截。
+2. **open_by_handle_at**：未 hook。Root 程式可用 file handle 開啟裝置；
+   這條路徑不經過 `do_filp_open`。
+3. **io_uring**：未逐一過濾。部分 opcode 可能經過 `do_filp_open`、
+   `vfs_ioctl` 或 `vfs_write`，但不保證全部覆蓋。
+4. **writev／pwritev／pwritev2**：`vfs_write` hook 不涵蓋向量寫入。
+   `misc` 槽位中繼資料守衛只檢查經過 `vfs_write` 的完整 32-byte 結構；
+   其他行程若已持有 `misc` fd，可能用向量寫入。
+5. **繼承 fd**：`vfs_write` 會攔截持有 misc fd 的完整 32-byte 槽位寫入，
+   但仍以 comm 快速過濾常見寫入者（init、vold、update_engine、bootctl、
+   shell、直譯器等）；comm 不在清單中的行程不會被檢查。其他受保護分區
+   仍依賴 open 檢查，模組載入前已取得的 fd 可繞過。此守衛也只檢查
+   `count == 32` 且 offset 2048 的完整結構寫入；其他長度或 offset 的部分
+   寫入不會被此守衛攔截。
 6. **掛載與檔案系統層寫入**：未 hook `mount`、`fsopen`、檔案系統 `write`。
    把受保護分區掛載後再寫檔案，不會被 open 檢查阻擋。
 7. **GPT／UFS boot LUN 廠商 ioctl 內容**：未解析。只有裝置節點 open 檢查、
    `BLKPG`／`BLKRRPART` 等已知 ioctl、以及 boot HAL 的 OTA 視窗限制。
-8. **TOCTOU**：檢查與原始 open 是兩個階段；Root 行程可在兩者之間替換路徑。
-   本模組以 inode `dev_t` 降低符號連結繞過，但沒有 atomic open 檢查。
+8. **TOCTOU**：`do_filp_open` hook 與後續以 `O_PATH` 解析是兩個階段；Root
+   行程可在兩者之間替換路徑。本模組以 inode `dev_t` 降低符號連結繞過，
+   但沒有 atomic open 檢查。
 9. **SELinux context**：以 procfs／`security_getprocattr` 盡力取得；取不到時
    記為 `unknown`。多數行程會以路徑／UID 後備，但 `system_server` 由於
    `app_process` 路徑與其他 App 共用，必須取得已知的 `u:r:system_server`
@@ -603,15 +611,16 @@ path=... uid=... pid=... ppid=... comm=... exe=... chain=... selinux=...
 13. **HAL 方法名稱**：核心層看不到 Binder/HAL 方法名稱；Boot control HAL
     的槽位切換是靠 `misc` 中繼資料內容與 OTA 視窗判斷，不是直接辨識
     `setActiveBootSlot` 方法。
-14. **唯讀 qseecom／smcinvoke 符號連結**：為了效能，`before_openat()` 對唯讀
-    開啟只在路徑字串含 `/dev/`、`qseecom` 或 `smcinvoke` 時才解析。若攻擊者
-    在 `/data` 建符號連結並以唯讀方式開啟 `/dev/qseecom`，這個 open 可能不會
-    被檢查；以 `O_RDWR` 開啟（ioctl 通常需要）或直接使用 `/dev` 路徑則會被
-    攔截。
-15. **openat2 的 resolve flags**：`before_openat2()` 會讀取 `flags`，但沒有完整
-    模擬 `resolve` 欄位（例如 `RESOLVE_IN_ROOT`、`RESOLVE_BENEATH`）的每一種
-    語意；裝置比對是以一般 VFS 解析結果為準。這可能造成保守的誤擋，或極端
-    情況下與實際解析不同。
+14. **唯讀 qseecom／smcinvoke 符號連結**：為了效能，`before_do_filp_open()`
+    對唯讀開啟只在路徑字串含 `/dev/`、`qseecom` 或 `smcinvoke` 時才解析。
+    若攻擊者在 `/data` 建符號連結並以唯讀方式開啟 `/dev/qseecom`，這個 open
+    可能不會被檢查；以 `O_RDWR` 開啟（ioctl 通常需要）或直接使用 `/dev` 路徑
+    則會被攔截。
+15. **openat2 的 resolve flags**：hook 位於 `do_filp_open`，可讀取
+    `open_flags.open_flag`，但沒有完整模擬 `open_flags` 中的 resolve 欄位
+    （例如 `RESOLVE_IN_ROOT`、`RESOLVE_BENEATH`）的每一種語意；裝置比對是以
+    一般 VFS 解析結果為準。這可能造成保守的誤擋，或極端情況下與實際解析
+    不同。
 16. **device-mapper／邏輯分割區別名**：本模組以實體 by-name／whole-disk 節點的
     `dev_t` 為準，沒有遞迴追蹤 device-mapper（`dm-*`）或 `super` 內邏輯分割區
     的別名。透過 dm 節點寫入 logical partition 不會被視為寫入 `super`；這類
@@ -623,20 +632,24 @@ path=... uid=... pid=... ppid=... comm=... exe=... chain=... selinux=...
     `struct bootloader_control` 位於 offset 2048、長度 32 bytes，且使用標準
     CRC32。不同廠商自訂的 misc 版面未解碼；若您的裝置不使用 AOSP 版面，
     請勿依賴這層守衛，並考慮用 `arm ota` 控制寫入。
-19. **全系統 hook 效能**：`openat`／`openat2` 會為每次開啟複製路徑，寫入
-    開啟還會多做一次 `O_PATH` 解析；`write`／`pwrite64` 會為每次寫入做
-    快速 `count == 32` 檢查。這是全系統額外開銷，可能影響大量開啟／寫入
-    的應用程式。
+19. **全系統 hook 效能**：`do_filp_open` 的寫入開啟會多做一次 `O_PATH`
+    解析；`vfs_write` 會為每次寫入做快速 `count == 32` 檢查；`vfs_ioctl`
+    會先檢查是否為破壞性指令。這是全系統額外開銷，可能影響大量開啟／寫入／
+    ioctl 的應用程式。
 20. **工具真實路徑**：白名單以 `/proc/<pid>/exe` 的真實路徑精確比對。若某個
     fsck／mkfs／sgdisk 工具其實是 `toybox` 或廠商路徑的 symlink，`exe`
     會顯示實際目標而不是 `/system/bin/fsck`、`/system/bin/sgdisk`，該路徑
     例外不會匹配。
     請先在 DRYRUN 日誌確認實際 `exe` 欄位；若您的裝置如此，請自行加入
     applet comm 例外。
-21. **fp hook 失敗**：若宿主的 `sys_call_table` 不可用、fp hook chain 已滿，
-    或未匯出 `fp_wrap_syscalln`／`fp_unwrap_syscalln`，模組可能載入失敗（缺
-    符號）或載入後 `hooks(...)` 為 0。`hooks(...)` 非全 1 時不會攔截；請先
-    檢查 `loaded:` 行，勿直接信任 `mode enforce`。
+21. **內層 hook 失敗**：若宿主未匯出 `hook_wrap`／`hook_unwrap_remove`，
+    模組會載入失敗；若 hook_wrap chain 已滿或 hook 目標無效，該 hook 為 0。
+    所需 `hooks(...)` 不為 1 時不會完整攔截；請先檢查 `loaded:` 行，勿直接
+    信任 `mode enforce`。
+22. **內層函式符號缺失**：`do_mknodat`，以及可能的 `vfs_write`、
+    `vfs_ioctl`/`ksys_ioctl`、`kernel_restart`、`do_filp_open`，在部分核心
+    可能不存在。本模組會記錄並只跳過該 hook，`loaded:` 的 `hooks(...)` 會
+    顯示 0。請先確認實際符號與 hook 狀態。
 
 ---
 
@@ -645,8 +658,8 @@ path=... uid=... pid=... ppid=... comm=... exe=... chain=... selinux=...
 1. 備份 `boot`、`init_boot`、`vbmeta`、`modemst1`、`modemst2`、`persist`。
 2. 以 DRYRUN 載入，執行 `ksud kpm run kpm_anti_brick_strict "status"`。
 3. 確認 `btf=yes`、`ready=yes`、`parts` 大於 0、`misc_valid=yes`，且
-   `loaded:` 行的 `hooks(...)` 都為 1；dmesg 沒有
-   `Unexpected kernel BRK exception`。
+   `loaded:` 行的所需 hooks 為 1（ioctl 的 `vfs_ioctl`／`ksys_ioctl` 其中
+   一個為 1）；dmesg 沒有 `Unexpected kernel BRK exception`。
 4. 在 Root Shell 嘗試：
    * `dd if=/dev/zero of=/dev/block/by-name/boot bs=1 count=1`：應出現
      `result=DRYRUN`／`reason=...`。
@@ -655,7 +668,9 @@ path=... uid=... pid=... ppid=... comm=... exe=... chain=... selinux=...
    * `reboot edl`：應記錄 `action=REBOOT result=DRYRUN`。
    * `mknod /data/local/tmp/b b 8 0`：應記錄 `action=MKNOD result=DRYRUN`。
 5. 確認沒有誤擋正常開機（`init`／`vold`／`update_engine` 的允許日誌）。
-6. 切換 `mode enforce`，重複上述測試，確認 syscall 回傳 `EPERM`。
+6. 切換 `mode enforce`，重複上述測試：open／ioctl／write／mknod 應回傳
+   `EPERM`；`reboot edl` 不會實際重啟（`kernel_restart` 為 void，syscall
+   可能回 0）。
 7. 測試管理器直接安裝：確認 `ksud` 的 boot 寫入為 `ALLOW
    reason=ksud:boot-patch`；測試 `arm boot 300` 後手動執行也能放行。
 8. 測試 `bootctl mark-boot-successful`：由 `post_ota.sh` 呼叫應允許，其他
@@ -668,8 +683,10 @@ path=... uid=... pid=... ppid=... comm=... exe=... chain=... selinux=...
 
 ## 13. 版本與變更
 
-* 1.0.0：初版。包含 openat／openat2、mknodat、ioctl、reboot、write／
-  pwrite64、BTF 偏移、執行期分區表、白名單、ksud boot-patch 例外、misc
-  槽位中繼資料守衛、控制命令、DRYRUN、日誌收集器、Makefile 與 CI。
-  系統呼叫 hook 使用 `fp_hook_syscalln()`（`sys_call_table` 函數指標），
-  以避免與 SukiSU Nova 的 Kprobe（BRK）衝突；作者為 zako。
+* 1.0.1：改用 `hook_wrap()` 掛鉤核心內層 C 函數（`do_filp_open`、
+  `vfs_ioctl`/`ksys_ioctl`、`kernel_restart`、`vfs_write`、`do_mknodat`），
+  移除所有 syscall table／`*_hook_syscalln`／`kpm_transit*` 路徑，避免
+  SukiSU Nova 的 Kprobe（BRK）衝突；作者為 zako。
+* 1.0.0：初版。包含 BTF 偏移、執行期分區表、白名單、ksud boot-patch
+  例外、misc 槽位中繼資料守衛、控制命令、DRYRUN、日誌收集器、Makefile
+  與 CI。
