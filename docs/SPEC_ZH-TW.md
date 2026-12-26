@@ -471,7 +471,8 @@ path=... uid=... pid=... ppid=... comm=... exe=... chain=... selinux=...
 * 寫入 `/data/adb/kpm_antibrick/antibrick.log`。
 * 超過 `5242880` bytes 時輪替，保留 `.1`、`.2`、`.3` 三份。
 * 以 `/proc/sys/kernel/random/boot_id` 與模組 `load_nonce` 處理重開機、
-  模組重新載入，避免漏記或重複。
+  模組重新載入，避免漏記或重複。每次輪詢都以 dmesg 中目前 `load_nonce` 的
+  `loaded:` 行為邊界；重載後即使還沒有新事件，也不會重複輸出舊事件。
 * 序列跳號時寫入 `[MISSING] sequence gap`。
 * `dmesg` 是環形緩衝區；收集器啟動前或 panic 時遺失的紀錄無法恢復。
 

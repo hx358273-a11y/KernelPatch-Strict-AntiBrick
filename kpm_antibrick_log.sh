@@ -91,10 +91,17 @@ while true; do
                 ;;
         esac
     done < "$DMESG_TMP"
-    if [ -n "$nonce_now" ] && [ "$nonce_now" != "$LAST_NONCE" ]; then
-        LAST_SEQ=0
-        LAST_NONCE="$nonce_now"
+    if [ -n "$nonce_now" ]; then
+        if [ "$nonce_now" != "$LAST_NONCE" ]; then
+            LAST_SEQ=0
+            LAST_NONCE="$nonce_now"
+        fi
+        # Re-establish the boundary on every poll.  dmesg is a ring buffer, so
+        # old events from a previous module load can still be present after the
+        # new "loaded:" line has been seen and no new event followed yet.
         SKIP_OLD=1
+    else
+        SKIP_OLD=0
     fi
 
     : > "$NEW_TMP"
