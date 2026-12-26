@@ -82,7 +82,8 @@ BTF KPM 辅助函数与 `hook_syscalln` API 时才能加载。
 
 * 内核系统行程：`init`、`ueventd`、`vold`、`update_engine`、
   `recovery`、`snapuserd`、`uncrypt`、fsck／mkfs 工具，以及
-  `system_server`（以 `app_process` 路径加 `u:r:system_server` context 判断）。
+  `system_server`（以 `app_process` 路径（含 ART APEX 路径）加
+  `u:r:system_server` context 判断）。
 * 厂商 boot control HAL（`/vendor/bin/hw/` 路径加 `u:r:hal_boot*` context）。
 * 需要 `/dev/qseecom`、`/dev/smcinvoke` 的加密 HAL。
 * 受信任的厂商 TEE／QSEECom daemon（`qseecomd`、`teed`、`smcinvoke`）与
@@ -116,8 +117,9 @@ BTF KPM 辅助函数与 `hook_syscalln` API 时才能加载。
 * 目标基底名称精确为 `boot`、`init_boot`、`vendor_boot`；
 * argv[1] 精确为 `boot-patch`、`boot-restore`、`boot-kernel` 或
   `uninstall`；
-* 且父行程链中存在 SukiSU Nova 管理器 App 行程（`/system/bin/app_process*`、
-  UID 1000 或 App UID（>=10000），行程名称／argv[0] 为 `com.sukisu.nova`、
+* 且父行程链中存在 SukiSU Nova 管理器 App 行程（`/system/bin/app_process*` 或
+  `/apex/com.android.art*/bin/app_process*`、UID 1000 或 App UID（>=10000），
+  行程名称／argv[0] 为 `com.sukisu.nova`、
   `com.sukisu.nova.pr` 或加上 `:service` 后缀），**或**已用 `arm boot`
   打开时间窗口。
 

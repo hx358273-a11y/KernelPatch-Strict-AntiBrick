@@ -88,7 +88,8 @@ The whitelist uses the executable's real path, UID and SELinux context:
 
 * Core system processes: `init`, `ueventd`, `vold`, `update_engine`,
   `recovery`, `snapuserd`, `uncrypt`, fsck/mkfs tools, and `system_server`
-  (by `app_process` path plus `u:r:system_server` context).
+  (by `app_process` path, including the ART APEX path, plus
+  `u:r:system_server` context).
 * Vendor boot control HAL (path under `/vendor/bin/hw/` +
   `u:r:hal_boot*` context).
 * Crypto HALs needed by `/dev/qseecom` and `/dev/smcinvoke`.
@@ -128,7 +129,8 @@ The module therefore allows only:
 * target base name exactly `boot`, `init_boot` or `vendor_boot`;
 * argv[1] exactly `boot-patch`, `boot-restore`, `boot-kernel` or `uninstall`;
 * and either an ancestor app process belonging to the SukiSU Nova manager
-  (`/system/bin/app_process*`, UID 1000 or an app UID (>=10000), process/argv[0] name
+  (`/system/bin/app_process*` or `/apex/com.android.art*/bin/app_process*`, UID 1000
+  or an app UID (>=10000), process/argv[0] name
   `com.sukisu.nova`, `com.sukisu.nova.pr`, or a `:service` suffix)
   **or** an explicit `arm boot` time window.
 

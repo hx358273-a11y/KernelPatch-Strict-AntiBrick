@@ -289,6 +289,21 @@ static bool kp_ends_with(const char *s, const char *suffix)
     return kp_strcmp(s + ls - lf, suffix) == 0;
 }
 
+static bool kp_is_app_process_exe(const char *exe)
+{
+    if (!exe || !exe[0]) return false;
+    if (kp_strcmp(exe, "/system/bin/app_process64") == 0 ||
+        kp_strcmp(exe, "/system/bin/app_process32") == 0 ||
+        kp_strcmp(exe, "/system/bin/app_process") == 0)
+        return true;
+    if (kp_starts_with(exe, "/apex/com.android.art") &&
+        (kp_ends_with(exe, "/bin/app_process64") ||
+         kp_ends_with(exe, "/bin/app_process32") ||
+         kp_ends_with(exe, "/bin/app_process")))
+        return true;
+    return false;
+}
+
 static bool kp_contains(const char *s, const char *needle)
 {
     return kp_strstr(s, needle) != NULL;
@@ -815,9 +830,7 @@ static bool kp_ancestor_is_manager(void)
         if (kp_ancestor_is_ksud_module(exe, cmd, clen))
             return false;
 
-        if (kp_strcmp(exe, "/system/bin/app_process64") == 0 ||
-            kp_strcmp(exe, "/system/bin/app_process") == 0 ||
-            kp_strcmp(exe, "/system/bin/app_process32") == 0)
+        if (kp_is_app_process_exe(exe))
             is_app = true;
 
         if (is_app && (si.uid == 1000U || si.uid >= 10000U)) {
@@ -830,7 +843,8 @@ static bool kp_ancestor_is_manager(void)
             if (clen > 0 && kp_starts_with(cmd, "com.sukisu.nova")) {
                 if (kp_manager_pkg_name(cmd)) return true;
             } else if (clen > 0 &&
-                       kp_starts_with(cmd, "/system/bin/app_process") &&
+                       (kp_starts_with(cmd, "/system/bin/app_process") ||
+                        kp_starts_with(cmd, "/apex/com.android.art")) &&
                        kp_manager_pkg_name(si.name)) {
                 return true;
             }
@@ -1639,9 +1653,7 @@ static bool kp_rule_allows(const struct proc_info *pi, const struct target_info 
         return false;
     }
 
-    if ((kp_is_path(exe, "/system/bin/app_process64") ||
-         kp_is_path(exe, "/system/bin/app_process32") ||
-         kp_is_path(exe, "/system/bin/app_process")) &&
+    if (kp_is_app_process_exe(exe) &&
         !kp_ctx_unknown(ctx) && kp_ctx_system_server(ctx)) {
         if (ti->cat & (CAT_BOOT | CAT_MISC | CAT_METADATA | CAT_SUPER)) {
             *reason = "core:system_server";

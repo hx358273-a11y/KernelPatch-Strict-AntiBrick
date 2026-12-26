@@ -295,8 +295,8 @@
    `uninstall`（由 `kp_get_current_argv1()` 讀取
    `/proc/<pid>/cmdline`）。
 6. 父行程鏈中存在 SukiSU Nova 管理器 App：
-   * exe 為 `/system/bin/app_process64`、`app_process32` 或
-     `app_process`；
+   * exe 為 `/system/bin/app_process64`、`app_process32`、`app_process`，或
+     `/apex/com.android.art*/bin/app_process*`；
    * UID 為 1000 或 App UID（>=10000，支援多使用者）；
    * 行程名稱／argv[0] 為 `com.sukisu.nova`、`com.sukisu.nova.pr`，或加上
      `:service` 後綴；若 `/proc/<pid>/cmdline` 的第一個 arg 是
@@ -511,6 +511,7 @@ path=... uid=... pid=... ppid=... comm=... exe=... chain=... selinux=...
 | 規格項目 | 主要函式／資料 |
 |---|---|
 | 嚴格白名單與執行鏈隔離 | `kp_rule_allows()`、`kp_is_*()`、`kp_ctx_*()`、`kp_ancestor_is_manager()` |
+| 管理器 App／system_server 的 app_process 路徑 | `kp_is_app_process_exe()`、`kp_ctx_system_server()`、`kp_ancestor_is_manager()` |
 | ksud 本體與管理器 `libksud.so` | `kp_is_ksud_path()`、`kp_path_has_manager_pkg()` |
 | Shell／直譯器封殺 | `kp_rule_allows()` 無 shell 規則、`kp_get_current_exe()` 取真實路徑 |
 | 第三方 Root App 封殺 | 不在白名單、UID／context 檢查 |
@@ -600,6 +601,12 @@ path=... uid=... pid=... ppid=... comm=... exe=... chain=... selinux=...
     開啟還會多做一次 `O_PATH` 解析；`write`／`pwrite64` 會為每次寫入做
     快速 `count == 32` 檢查。這是全系統額外開銷，可能影響大量開啟／寫入
     的應用程式。
+20. **工具真實路徑**：白名單以 `/proc/<pid>/exe` 的真實路徑精確比對。若某個
+    fsck／mkfs／sgdisk 工具其實是 `toybox` 或廠商路徑的 symlink，`exe`
+    會顯示實際目標而不是 `/system/bin/fsck`、`/system/bin/sgdisk`，該路徑
+    例外不會匹配。
+    請先在 DRYRUN 日誌確認實際 `exe` 欄位；若您的裝置如此，請自行加入
+    applet comm 例外。
 
 ---
 
