@@ -298,6 +298,10 @@ items:
   `pwritev`, or mount/filesystem-level writes.
 * The check and the original open are separate; a root process that races the
   path between them is outside the guarantee.
+* The hooks are system-wide: every `openat`/`openat2` copies the path, every
+  write open does an extra `O_PATH` resolution, and every `write`/`pwrite64`
+  has a fast 32-byte count check.  This adds overhead for open/write-heavy
+  workloads.
 * SELinux context is best-effort (procfs / `security_getprocattr`); if it
   cannot be read, path/UID checks remain and the field is logged as `unknown`.
 * Whole-disk and GPT writes are blocked by the device check, but vendor-specific

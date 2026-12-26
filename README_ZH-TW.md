@@ -277,6 +277,9 @@ KernelPatch patch 與上游 KernelPatch 建置。
   `pwritev`，也未攔截掛載後的檔案系統層寫入。
 * 檢查與原始 open 是兩個階段；能在那之間競速替換路徑的 Root 行程，不在
   保證範圍內。
+* Hook 是全系統的：每次 `openat`／`openat2` 都會複製路徑，每次寫入開啟多做
+  一次 `O_PATH` 解析，每次 `write`／`pwrite64` 都會做快速 32-byte 計數檢查。
+  對大量開啟／寫入的工作負載會增加開銷。
 * SELinux context 為盡力而為（procfs／`security_getprocattr`）；讀不到時多數
   行程仍會用路徑／UID 判斷，並把欄位記錄為 `unknown`。`system_server` 因為
   執行檔與其他 App 共用，必須取得已知 context。

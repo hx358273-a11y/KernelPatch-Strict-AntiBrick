@@ -591,6 +591,10 @@ path=... uid=... pid=... ppid=... comm=... exe=... chain=... selinux=...
     `struct bootloader_control` 位於 offset 2048、長度 32 bytes，且使用標準
     CRC32。不同廠商自訂的 misc 版面未解碼；若您的裝置不使用 AOSP 版面，
     請勿依賴這層守衛，並考慮用 `arm ota` 控制寫入。
+19. **全系統 hook 效能**：`openat`／`openat2` 會為每次開啟複製路徑，寫入
+    開啟還會多做一次 `O_PATH` 解析；`write`／`pwrite64` 會為每次寫入做
+    快速 `count == 32` 檢查。這是全系統額外開銷，可能影響大量開啟／寫入
+    的應用程式。
 
 ---
 
