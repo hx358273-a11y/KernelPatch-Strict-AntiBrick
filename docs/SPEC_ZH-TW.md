@@ -302,6 +302,8 @@
      `:service` 後綴；若 `/proc/<pid>/cmdline` 的第一個 arg 是
      `com.sukisu.nova...`，會用完整名稱再做一次精確檢查，避免
      `com.sukisu.nova.evil` 這類前綴冒充；
+   * 該 App 行程的父行程必須是系統 zygote（`app_process`、PPid 為 1、
+     cmdline 含 `--zygote`），避免 Root 行程自行 `app_process` 冒充；
    **或**已有 `arm boot` 時間視窗。
 7. 任何祖先的 cmdline 不得包含 `/data/adb/modules`（含 `modules_update`）、
    `/data/adb/post-fs-data.d` 或 `/data/adb/service.d`；任何祖先若本身是
@@ -313,7 +315,9 @@
 `/proc/<pid>/status` 的 `PPid` 走最多 8 層，使用 `/proc/<pid>/exe` 取得祖先
 執行檔，並以 status 的 `Name`／`Uid` 欄位判斷；若 `/proc/<pid>/cmdline`
 第一個 arg 帶有完整管理器套件名稱，會再用 `kp_manager_pkg_name()` 做精確
-檢查。全程不直接解引用其他 `task_struct`，避免行程結束時的 UAF。
+檢查。`kp_parent_is_zygote()` 進一步要求找到的 App 行程是 zygote 的子行程
+（zygote 的 PPid 為 1、exe 為 `app_process`、cmdline 含 `--zygote`）。全程
+不直接解引用其他 `task_struct`，避免行程結束時的 UAF。
 
 ### 5.2 為什麼需要父行程鏈
 
@@ -511,7 +515,7 @@ path=... uid=... pid=... ppid=... comm=... exe=... chain=... selinux=...
 | 規格項目 | 主要函式／資料 |
 |---|---|
 | 嚴格白名單與執行鏈隔離 | `kp_rule_allows()`、`kp_is_*()`、`kp_ctx_*()`、`kp_ancestor_is_manager()` |
-| 管理器 App／system_server 的 app_process 路徑 | `kp_is_app_process_exe()`、`kp_ctx_system_server()`、`kp_ancestor_is_manager()` |
+| 管理器 App／system_server 的 app_process 路徑 | `kp_is_app_process_exe()`、`kp_ctx_system_server()`、`kp_ancestor_is_manager()`、`kp_parent_is_zygote()` |
 | ksud 本體與管理器 `libksud.so` | `kp_is_ksud_path()`、`kp_path_has_manager_pkg()` |
 | Shell／直譯器封殺 | `kp_rule_allows()` 無 shell 規則、`kp_get_current_exe()` 取真實路徑 |
 | 第三方 Root App 封殺 | 不在白名單、UID／context 檢查 |

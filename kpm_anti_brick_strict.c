@@ -793,6 +793,27 @@ static bool kp_manager_pkg_name(const char *s)
 }
 
 /*
+ * The manager App must be a normal zygote child.  A root-launched
+ * app_process with a spoofed nice name has no zygote parent and must not
+ * unlock the direct-install exception.
+ */
+static bool kp_parent_is_zygote(long pid)
+{
+    int ppid = -1;
+    int zppid = -1;
+    char exe[KP_EXE_MAX];
+    char cmd[KP_PATH_MAX];
+    long len;
+
+    if (!kp_get_ppid(pid, &ppid) || ppid <= 0) return false;
+    if (!kp_get_ppid(ppid, &zppid) || zppid != 1) return false;
+    kp_get_task_exe_pid(ppid, exe, sizeof(exe));
+    if (!kp_is_app_process_exe(exe)) return false;
+    len = kp_read_cmdline_pid(ppid, cmd, sizeof(cmd));
+    return len > 0 && kp_cmdline_has_arg(cmd, len, "--zygote");
+}
+
+/*
  * The SukiSU Nova manager runs ksud/libksud.so from its root shell.  Walking
  * the process parent chain and finding the manager app process distinguishes
  * a user-initiated UI operation from a module script launched by ksud at boot
@@ -841,10 +862,12 @@ static bool kp_ancestor_is_manager(void)
              * app_process command line.
              */
             if (clen > 0 && kp_starts_with(cmd, "com.sukisu.nova")) {
-                if (kp_manager_pkg_name(cmd)) return true;
+                if (kp_parent_is_zygote(pid) && kp_manager_pkg_name(cmd))
+                    return true;
             } else if (clen > 0 &&
                        (kp_starts_with(cmd, "/system/bin/app_process") ||
                         kp_starts_with(cmd, "/apex/com.android.art")) &&
+                       kp_parent_is_zygote(pid) &&
                        kp_manager_pkg_name(si.name)) {
                 return true;
             }

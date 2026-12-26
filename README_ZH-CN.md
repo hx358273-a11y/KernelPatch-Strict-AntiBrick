@@ -120,8 +120,9 @@ BTF KPM 辅助函数与 `hook_syscalln` API 时才能加载。
 * 且父行程链中存在 SukiSU Nova 管理器 App 行程（`/system/bin/app_process*` 或
   `/apex/com.android.art*/bin/app_process*`、UID 1000 或 App UID（>=10000），
   行程名称／argv[0] 为 `com.sukisu.nova`、
-  `com.sukisu.nova.pr` 或加上 `:service` 后缀），**或**已用 `arm boot`
-  打开时间窗口。
+  `com.sukisu.nova.pr` 或加上 `:service` 后缀）。该 App 行程本身必须是系统
+  zygote 的子行程（`app_process`、PPid 1、cmdline 含 `--zygote`）；Root 自行
+  启动并冒充名称的 `app_process` 不会放行。**或**已用 `arm boot` 打开时间窗口。
 
 由 ksud 在开机时启动的模块脚本，其祖先是 init／ksud，不是管理器 App，因此
 无法使用这个例外。若任何祖先的 cmdline 含 `/data/adb/modules`（含

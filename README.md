@@ -128,11 +128,15 @@ The module therefore allows only:
 * UID 0;
 * target base name exactly `boot`, `init_boot` or `vendor_boot`;
 * argv[1] exactly `boot-patch`, `boot-restore`, `boot-kernel` or `uninstall`;
-* and either an ancestor app process belonging to the SukiSU Nova manager
-  (`/system/bin/app_process*` or `/apex/com.android.art*/bin/app_process*`, UID 1000
-  or an app UID (>=10000), process/argv[0] name
-  `com.sukisu.nova`, `com.sukisu.nova.pr`, or a `:service` suffix)
-  **or** an explicit `arm boot` time window.
+* and either
+  * an ancestor app process belonging to the SukiSU Nova manager
+    (`/system/bin/app_process*` or `/apex/com.android.art*/bin/app_process*`,
+    UID 1000 or an app UID (>=10000), process/argv[0] name
+    `com.sukisu.nova`, `com.sukisu.nova.pr`, or a `:service` suffix).  That
+    app process must itself be a child of the system zygote (`app_process`,
+    PPid 1, `--zygote` cmdline; a root-launched `app_process` with a spoofed
+    name does not count), or
+  * an explicit `arm boot` time window is in effect.
 
 A module script launched by ksud at boot has init/ksud ancestors, not the
 manager app, so it cannot use this exception.  The exception is also rejected
