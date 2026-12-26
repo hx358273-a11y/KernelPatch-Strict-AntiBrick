@@ -20,9 +20,9 @@
 
 ## 0. 重要前提
 
-1. 本模組預設為 **DRYRUN**。要實際攔截，必須以 `--args "enforce"` 載入，
-   或執行 `mode enforce`。BTF／offset 尚未就緒時，`mode enforce` 會被拒絕，
-   並強制維持 DRYRUN。
+1. 本模組預設為 **ENFORCE**。若要只記錄，請以 `--args "dryrun"`（或
+   `--args "observe"`）載入，或執行 `observe`／`mode dryrun`。BTF／offset
+   尚未就緒時，`enforce` 會被拒絕並強制維持 DRYRUN。
 2. 模組需要 KernelPatch 匯出的 BTF KPM API：
    `kp_btf_available()`、`kp_btf_member_offset()`。若宿主沒有這兩個符號，
    模組會在 KPM 載入階段因 unknown symbol 而失敗。SukiSU Nova 目前內建的
@@ -499,6 +499,15 @@ path=... uid=... pid=... ppid=... comm=... exe=... chain=... selinux=...
 * 若 `loaded:` 行本身已被環形緩衝區覆蓋，模組重載後的序列重置可能無法自動
   辨識；此時可能漏掉重載後的新事件，需手動檢查 dmesg 或清除狀態重啟收集器。
 
+### 8.3 SukiSU UI 命令與 logs
+
+模組在 `.kpm.commands` section 宣告四筆 288-byte 記錄（name[32]、usage[96]、
+help[160]）：`enforce`、`observe`、`logs`、`status`。SukiSU 介面會把它們顯示為
+按鈕；`mode enforce`／`mode dryrun` 仍為別名。`logs` 由記憶體環形緩衝區回傳
+最近 15 筆摘要（`#seq action result t=target c=comm r=reason`），不執行 shell、
+不讀取檔案；完整日誌仍在 dmesg。預設載入模式為 ENFORCE，第一次測試可用
+`--args "dryrun"` 進入 observe。
+
 ---
 
 ## 9. 建置與 CI
@@ -656,7 +665,7 @@ path=... uid=... pid=... ppid=... comm=... exe=... chain=... selinux=...
 ## 12. 建議測試流程
 
 1. 備份 `boot`、`init_boot`、`vbmeta`、`modemst1`、`modemst2`、`persist`。
-2. 以 DRYRUN 載入，執行 `ksud kpm run kpm_anti_brick_strict "status"`。
+2. 以 observe 模式（`--args "dryrun"`）載入，執行 `ksud kpm run kpm_anti_brick_strict "status"`。
 3. 確認 `btf=yes`、`ready=yes`、`parts` 大於 0、`misc_valid=yes`，且
    `loaded:` 行的所需 hooks 為 1（ioctl 的 `vfs_ioctl`／`ksys_ioctl` 其中
    一個為 1）；dmesg 沒有 `Unexpected kernel BRK exception`。
@@ -686,7 +695,9 @@ path=... uid=... pid=... ppid=... comm=... exe=... chain=... selinux=...
 * 1.0.1：改用 `hook_wrap()` 掛鉤核心內層 C 函數（`do_filp_open`、
   `vfs_ioctl`/`ksys_ioctl`、`kernel_restart`、`vfs_write`、`do_mknodat`），
   移除所有 syscall table／`*_hook_syscalln`／`kpm_transit*` 路徑，避免
-  SukiSU Nova 的 Kprobe（BRK）衝突；作者為 zako。
+  SukiSU Nova 的 Kprobe（BRK）衝突；新增 `.kpm.commands` 宣告
+  `enforce`／`observe`／`logs`／`status`，`logs` 保留最近 15 筆摘要；
+  預設模式改為 ENFORCE；作者為 zako。
 * 1.0.0：初版。包含 BTF 偏移、執行期分區表、白名單、ksud boot-patch
   例外、misc 槽位中繼資料守衛、控制命令、DRYRUN、日誌收集器、Makefile
   與 CI。

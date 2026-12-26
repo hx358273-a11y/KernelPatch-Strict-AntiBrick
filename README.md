@@ -12,7 +12,7 @@ that expose the KernelPatch KPM API, including the BTF KPM helpers.
 * KPM name: `kpm_anti_brick_strict`
 * Artifact: `kpm_anti_brick_strict.kpm`
 * Target: ARM64, Linux 5.10 / 5.15 / 6.1 / 6.6 GKI
-* Default mode: **DRYRUN** (log only)
+* Default mode: **ENFORCE** (block by default; use `observe` / `--args "dryrun"` for log-only)
 * Author: zako
 * License: GPL-2.0-only
 
@@ -215,16 +215,18 @@ also want `customize.sh` operations covered.
 1. Download `kpm_anti_brick_strict.kpm` from the Actions artifact or Release.
 2. Copy it to `/data/adb/kpm/` and install it with an explicit mode:
 
-```sh
-ksud kpm install /data/adb/kpm/kpm_anti_brick_strict.kpm \
-  --stage post-fs-data --args "enforce" --load
-```
-
-To start in the safe default (log only), omit `--args "enforce"`:
+The module now defaults to ENFORCE. Install with:
 
 ```sh
 ksud kpm install /data/adb/kpm/kpm_anti_brick_strict.kpm \
   --stage post-fs-data --load
+```
+
+To start in observe/DRYRUN mode, use:
+
+```sh
+ksud kpm install /data/adb/kpm/kpm_anti_brick_strict.kpm \
+  --stage post-fs-data --args "dryrun" --load
 ```
 
 The module's load argument can be changed later with:
@@ -239,6 +241,9 @@ ksud kpm reload kpm_anti_brick_strict
 ```sh
 ksud kpm run kpm_anti_brick_strict "help"
 ksud kpm run kpm_anti_brick_strict "status"
+ksud kpm run kpm_anti_brick_strict "enforce"
+ksud kpm run kpm_anti_brick_strict "observe"
+ksud kpm run kpm_anti_brick_strict "logs"
 ksud kpm run kpm_anti_brick_strict "mode enforce"
 ksud kpm run kpm_anti_brick_strict "mode dryrun"
 ksud kpm run kpm_anti_brick_strict "reload"
@@ -247,6 +252,13 @@ ksud kpm run kpm_anti_brick_strict "ota off"
 ksud kpm run kpm_anti_brick_strict "arm boot 300"
 ksud kpm run kpm_anti_brick_strict "boot off"
 ```
+
+## SukiSU UI commands
+
+The module declares `enforce`, `observe`, `logs` and `status` in the
+`.kpm.commands` ELF section, so SukiSU shows them as buttons. `mode enforce`
+and `mode dryrun` remain accepted aliases. `logs` returns the latest 15
+compact anti-brick events in the Output dialog.
 
 `mode enforce` is refused while BTF/offset readiness is incomplete.
 
@@ -304,7 +316,7 @@ builds against both the SukiSU KernelPatch patch and upstream KernelPatch.
 ## Verify before trusting
 
 1. Back up `boot`, `init_boot`, `vbmeta`, `modemst1`, `modemst2`, `persist`.
-2. Load in DRYRUN mode, check `status`, and confirm the expected hooks in the
+2. Load in observe mode with `--args "dryrun"`, check `status`, and confirm the expected hooks in the
    `loaded:` line are 1 (the ioctl pair may show either `vfs_ioctl` or
    `ksys_ioctl`), with no `Unexpected kernel BRK exception` in dmesg.
 3. Try harmless protected writes (for example, open `boot` read-only must not
@@ -347,9 +359,7 @@ items:
 
 ## Safety
 
-Editing low-level partitions can permanently brick a device.  Keep verified
-backups and never load an `enforce` build on a device whose recovery path has
-not been tested.  zako is responsible for device-specific partition additions
+Editing low-level partitions can permanently brick a device.  Keep verified backups.  The default is now ENFORCE: for the first boot, load with `--args "dryrun"` (observe), verify the map and hook flags, and only then rely on enforcement; never enforce on a device whose recovery path has not been tested.  zako is responsible for device-specific partition additions
 and testing.
 
 ## License

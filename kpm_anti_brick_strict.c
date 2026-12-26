@@ -56,6 +56,25 @@ KPM_LICENSE("GPL v2");
 KPM_AUTHOR("zako");
 KPM_DESCRIPTION("Strict anti-brick KPM: block unauthorized partition writes, slot switches and interpreter abuse");
 
+/*
+ * SukiSU Nova's KPM UI reads .kpm.commands.  Each record is 288 bytes:
+ * name[32], usage[96], help[160].  Keep the layout packed and aligned(1).
+ */
+struct kpm_command_decl {
+    char name[32];
+    char usage[96];
+    char help[160];
+} __attribute__((packed));
+
+_Static_assert(sizeof(struct kpm_command_decl) == 288, "KPM command record size");
+
+static const struct kpm_command_decl __kpm_commands[] __attribute__((used)) __attribute__((section(".kpm.commands"))) __attribute__((aligned(1))) = {
+    { "enforce", "", "Switch to ENFORCE mode (default at load)" },
+    { "observe", "", "Switch to observe/DRYRUN mode (log only)" },
+    { "logs", "", "Show the latest 15 anti-brick log events" },
+    { "status", "", "Show current mode, readiness, partition map and windows" },
+};
+
 /* ------------------------------------------------------------------------- */
 /* Constants                                                                 */
 /* ------------------------------------------------------------------------- */
@@ -66,8 +85,10 @@ KPM_DESCRIPTION("Strict anti-brick KPM: block unauthorized partition writes, slo
 #define KP_EXE_MAX              256
 #define KP_CTX_MAX              128
 #define KP_CHAIN_MAX            256
-#define KP_CMD_MAX              1024
+#define KP_CMD_MAX              2048
 #define KP_LOG_MAX              1024
+#define KP_LOG_RING             15
+#define KP_LOG_RING_LINE        112
 #define KP_ARG_MAX              256
 #define KP_MAX_ARGS             8
 #define KP_MAX_CHAIN            6
@@ -171,6 +192,12 @@ static unsigned long long g_seq;
 static unsigned long long g_ota_until;
 static unsigned long long g_boot_arm_until;
 static u64 g_load_nonce;
+
+struct kp_log_ring_entry { char line[KP_LOG_RING_LINE]; };
+static struct kp_log_ring_entry g_log_ring[KP_LOG_RING];
+static unsigned int g_log_ring_next;
+static unsigned int g_log_ring_count;
+static int g_log_ring_lock;
 
 struct part_entry {
     u32  dev;
@@ -1971,6 +1998,20 @@ static void kp_log_event(const char *action, const char *result, const char *rea
                pi ? (unsigned int)pi->uid : 0U, pidbuf, ppidbuf,
                commlog, exelog, chainlog, ctxlog);
 
+    {
+        char ringline[KP_LOG_RING_LINE];
+        kp_snprintf(ringline, sizeof(ringline),
+                    "#%llu %s %s t=%.20s c=%.16s r=%.16s",
+                    seq, action, result, targetlog, commlog, reason);
+        while (__atomic_test_and_set(&g_log_ring_lock, __ATOMIC_ACQUIRE)) { }
+        kp_strlcpy(g_log_ring[g_log_ring_next].line, ringline,
+                   sizeof(g_log_ring[g_log_ring_next].line));
+        g_log_ring_next++;
+        if (g_log_ring_next >= KP_LOG_RING) g_log_ring_next = 0;
+        if (g_log_ring_count < KP_LOG_RING) g_log_ring_count++;
+        __atomic_clear(&g_log_ring_lock, __ATOMIC_RELEASE);
+    }
+
     if (result[0] == 'B' || result[0] == 'D') pr_warn("%s", line);
     else pr_info("%s", line);
 }
@@ -2603,9 +2644,12 @@ static void kp_control_reply(char *out_msg, int outlen, const char *text)
 
 static const char kp_help_text[] =
     "kpm_anti_brick_strict commands:\n"
+    "  enforce                switch to ENFORCE mode (default at load)\n"
+    "  observe                switch to observe/DRYRUN mode (log only)\n"
+    "  logs                   show the latest 15 anti-brick log events\n"
     "  status                 show mode, BTF/offset readiness, partition map count and OTA window\n"
-    "  mode dryrun            log-only mode (default at load)\n"
-    "  mode enforce           actually return -EPERM for blocked operations\n"
+    "  mode enforce           alias of enforce\n"
+    "  mode dryrun            alias of observe\n"
     "  reload                 rescan /dev/block/by-name and rebuild the dev_t map\n"
     "  arm ota [seconds]      allow boot_control HAL / bootctl slot changes for N seconds (default 600, max 7200)\n"
     "  arm boot [seconds]     allow ksud boot-patch/boot-restore without manager ancestor for N seconds (default 300, max 3600)\n"
@@ -2649,14 +2693,40 @@ static long anti_brick_control0(const char *args, char *__user out_msg, int outl
 
     out[0] = 0;
 
+    if (kp_strcmp(cmd, "enforce") == 0) {
+        kp_strlcpy(cmd, "mode", sizeof(cmd));
+        kp_strlcpy(arg1, "enforce", sizeof(arg1));
+    } else if (kp_strcmp(cmd, "observe") == 0) {
+        kp_strlcpy(cmd, "mode", sizeof(cmd));
+        kp_strlcpy(arg1, "dryrun", sizeof(arg1));
+    }
+
     if (!cmd[0] || kp_strcmp(cmd, "help") == 0) {
         kp_control_reply(out_msg, outlen, kp_help_text);
         return 0;
     }
 
+    if (kp_strcmp(cmd, "logs") == 0) {
+        unsigned int count;
+        unsigned int start;
+        unsigned int i;
+
+        while (__atomic_test_and_set(&g_log_ring_lock, __ATOMIC_ACQUIRE)) { }
+        count = g_log_ring_count;
+        start = (g_log_ring_next + KP_LOG_RING - count) % KP_LOG_RING;
+        kp_appendf(out, &off, (int)sizeof(out), "recent %u events:\n", count);
+        for (i = 0; i < count; i++) {
+            unsigned int idx = (start + i) % KP_LOG_RING;
+            kp_appendf(out, &off, (int)sizeof(out), "%s\n", g_log_ring[idx].line);
+        }
+        __atomic_clear(&g_log_ring_lock, __ATOMIC_RELEASE);
+        kp_control_reply(out_msg, outlen, out);
+        return 0;
+    }
+
     if (kp_strcmp(cmd, "status") == 0) {
         kp_appendf(out, &off, (int)sizeof(out),
-                   "name=kpm_anti_brick_strict version=1.0.0 mode=%s btf=%s ready=%s selinux=%s parts=%d map=%s slot_guard=%s misc_valid=%s ota=%s\n",
+                   "name=kpm_anti_brick_strict version=1.0.1 mode=%s btf=%s ready=%s selinux=%s parts=%d map=%s slot_guard=%s misc_valid=%s ota=%s\n",
                    g_dryrun ? "DRYRUN" : "ENFORCE",
                    g_btf_ok ? "yes" : "no",
                    g_ready ? "yes" : "no",
@@ -2886,9 +2956,10 @@ static long anti_brick_init(const char *args, const char *event, void *__user re
     g_load_nonce = get_random_u64();
     if (!g_load_nonce)
         g_load_nonce = (u64)kp_now_seconds() ^ (u64)(unsigned long)current;
-    g_dryrun = true;
-    if (kp_args_contains(pargs, "enforce") && !kp_args_contains(pargs, "dryrun"))
-        g_dryrun = false;
+    g_dryrun = false; /* default boot mode: ENFORCE */
+    if ((kp_args_contains(pargs, "dryrun") || kp_args_contains(pargs, "observe")) &&
+        !kp_args_contains(pargs, "enforce"))
+        g_dryrun = true;
 
     kp_init_functions();
     kp_init_offsets();

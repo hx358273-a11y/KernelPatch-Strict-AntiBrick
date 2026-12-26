@@ -51,7 +51,7 @@ jobs:
           set -eu
           test -s kpm_anti_brick_strict.kpm
           file kpm_anti_brick_strict.kpm
-          aarch64-linux-gnu-readelf -S kpm_anti_brick_strict.kpm | grep -E '\.kpm\.(info|init|ctl0|exit)'
+          aarch64-linux-gnu-readelf -S kpm_anti_brick_strict.kpm | grep -E '\.kpm\.(info|init|ctl0|exit|commands)'
           if aarch64-linux-gnu-nm -u kpm_anti_brick_strict.o | grep -E ' (memset|memcpy|__stack_chk_fail)$'; then
             echo "unexpected compiler runtime dependency in KPM" >&2
             exit 1

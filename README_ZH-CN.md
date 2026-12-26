@@ -12,7 +12,7 @@ KernelPatch／Magisk 类 KPM 宿主设计。
 * 模块名称：`kpm_anti_brick_strict`
 * 产物：`kpm_anti_brick_strict.kpm`
 * 目标：ARM64、Linux 5.10／5.15／6.1／6.6 GKI
-* 缺省模式：**DRYRUN**（只记录、不拦截）
+* 缺省模式：**ENFORCE**（缺省拦截；`observe`／`--args "dryrun"` 可切回只记录）
 * 作者：zako
 * 授权：GPL-2.0-only
 
@@ -192,16 +192,18 @@ SukiSU 目前 `on_post_fs_data()` 的顺序是：先运行一般
 1. 从 Actions Artifact 或 Release 下载 `kpm_anti_brick_strict.kpm`。
 2. 拷贝到 `/data/adb/kpm/`，并以明确模式安装：
 
-```sh
-ksud kpm install /data/adb/kpm/kpm_anti_brick_strict.kpm \
-  --stage post-fs-data --args "enforce" --load
-```
-
-若要先以安全默认值（只记录）加载，省略 `--args "enforce"`：
+模块现在缺省为 ENFORCE。安装：
 
 ```sh
 ksud kpm install /data/adb/kpm/kpm_anti_brick_strict.kpm \
   --stage post-fs-data --load
+```
+
+若要以 observe／DRYRUN 模式启动：
+
+```sh
+ksud kpm install /data/adb/kpm/kpm_anti_brick_strict.kpm \
+  --stage post-fs-data --args "dryrun" --load
 ```
 
 之后可用下列指令修改加载参数：
@@ -216,6 +218,9 @@ ksud kpm reload kpm_anti_brick_strict
 ```sh
 ksud kpm run kpm_anti_brick_strict "help"
 ksud kpm run kpm_anti_brick_strict "status"
+ksud kpm run kpm_anti_brick_strict "enforce"
+ksud kpm run kpm_anti_brick_strict "observe"
+ksud kpm run kpm_anti_brick_strict "logs"
 ksud kpm run kpm_anti_brick_strict "mode enforce"
 ksud kpm run kpm_anti_brick_strict "mode dryrun"
 ksud kpm run kpm_anti_brick_strict "reload"
@@ -224,6 +229,12 @@ ksud kpm run kpm_anti_brick_strict "ota off"
 ksud kpm run kpm_anti_brick_strict "arm boot 300"
 ksud kpm run kpm_anti_brick_strict "boot off"
 ```
+
+## SukiSU UI 指令
+
+模块在 `.kpm.commands` ELF section 声明 `enforce`、`observe`、`logs`、`status`，
+SukiSU 接口会显示为按钮；`mode enforce`／`mode dryrun` 仍可使用。`logs` 会在
+Output 弹窗回传最近 15 笔精简拦截／观察事件。
 
 BTF／offset 尚未就绪时，`mode enforce` 会被拒绝。
 
@@ -279,7 +290,7 @@ KernelPatch patch 与上游 KernelPatch 建置。
 ## 信任前请先验证
 
 1. 备份 `boot`、`init_boot`、`vbmeta`、`modemst1`、`modemst2`、`persist`。
-2. 以 DRYRUN 模式加载，检查 `status`，并确认 load 行的所需 hooks 为 1
+2. 以 observe 模式（`--args "dryrun"`）加载，检查 `status`，并确认 load 行的所需 hooks 为 1
    （ioctl 的 `vfs_ioctl`／`ksys_ioctl` 其中一个为 1），dmesg 没有
    `Unexpected kernel BRK exception`。
 3. 尝试无害的受保护写入（例如唯读打开 `boot` 不应被挡；从 Root Shell 以
@@ -316,8 +327,7 @@ KernelPatch patch 与上游 KernelPatch 建置。
 
 ## 安全提醒
 
-修改底层分区可能让设备永久变砖。请保留可验证的备份，不要在尚未测试救援
-路径的设备上加载 `enforce` 组建。设备特定分区的增补与测试请由 zako 负责。
+修改底层分区可能让设备永久变砖。请保留可验证的备份。缺省已改为 ENFORCE：第一次开机请以 `--args "dryrun"`（observe）加载，确认 partition map 与 hook 旗标后再依赖强制模式；不要在尚未测试救援路径的设备上 enforce。设备特定分区的增补与测试请由 zako 负责。
 
 ## 授权
 
