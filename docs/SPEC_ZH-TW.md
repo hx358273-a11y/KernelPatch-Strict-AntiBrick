@@ -445,7 +445,9 @@ path=... uid=... pid=... ppid=... comm=... exe=... chain=... selinux=...
 
 * `result`：`ALLOW`／`BLOCK`／`DRYRUN`。
 * `action`：`OPEN_WRITE`、`OPEN_CHAR`、`IOCTL`、`MKNOD`、`REBOOT`、
-  `SLOT_META`。
+  `SLOT_META`。`SLOT_META` 的 `reason` 包含 `slot-meta-normal`（正常
+  mark／active 更新）、`slot-meta-ota`、`slot-meta-ksud`、
+  `slot-meta-change`（阻擋或 DRYRUN）、`boot-hal-reinit`（學習新結構）。
 * 序列號以 `__atomic_add_fetch()` 遞增，因為 hook 可能並行執行。
 * 取不到的欄位寫 `unknown`。
 * `openat`／`openat2`／`mknodat` 的 `path` 是呼叫者傳入的路徑；`ioctl` 與
@@ -551,7 +553,10 @@ path=... uid=... pid=... ppid=... comm=... exe=... chain=... selinux=...
    fd。惡意行程若在模組載入前已取得受保護分區 fd，可能繞過 open 檢查。
    此外，`misc` 槽位中繼資料守衛以 comm 快速過濾常見寫入者（init、vold、
    update_engine、bootctl、shell、直譯器等）；若某行程持有繼承的 misc fd 但
-   comm 不在清單中，該守衛不會檢查它。
+   comm 不在清單中，該守衛不會檢查它。此守衛也只檢查 `count == 32` 且
+   offset 2048 的完整結構寫入；已持有 misc fd 的行程可用其他長度或 offset
+   的部分寫入改動 BCB／優先權，這些部分寫入不會被此守衛攔截，仍依賴 open
+   檢查。
 6. **掛載與檔案系統層寫入**：未 hook `mount`、`fsopen`、檔案系統 `write`。
    把受保護分區掛載後再寫檔案，不會被 open 檢查阻擋。
 7. **GPT／UFS boot LUN 廠商 ioctl 內容**：未解析。只有裝置節點 open 檢查、

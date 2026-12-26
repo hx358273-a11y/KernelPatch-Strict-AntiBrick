@@ -2501,6 +2501,9 @@ static void kp_handle_write(hook_fargs4_t *args, bool pwrite64)
 
     if (kp_misc_meta_ok(new_ctrl)) {
         kp_commit_misc_ctrl(new_ctrl);
+        kp_get_proc_info(&pi);
+        kp_log_event("SLOT_META", "ALLOW", "slot-meta-normal", "misc",
+                     g_misc_dev, true, fdpath, &pi);
         return;
     }
 
