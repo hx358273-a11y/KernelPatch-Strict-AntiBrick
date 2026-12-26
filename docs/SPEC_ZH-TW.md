@@ -239,7 +239,7 @@
   ├─ system_server：需已知 u:r:system_server context，CAT_BOOT | CAT_MISC | CAT_METADATA | CAT_SUPER
   ├─ boot control HAL：CAT_MISC（由槽位中繼資料寫入守衛處理）
   │                      或 OTA 視窗內 CAT_MISC | CAT_DISK
-  ├─ bootctl：mark-boot-successful 僅 post_ota.sh 父行程或 OTA 視窗允許 CAT_MISC；
+  ├─ bootctl（UID 0）：mark-boot-successful 僅 post_ota.sh 父行程或 OTA 視窗允許 CAT_MISC；
   │            set-active/set-slot-as-unbootable 僅 OTA 視窗或 ksud -u
   ├─ sgdisk：僅 OTA 視窗可寫 CAT_DISK
   ├─ keymaster/keymint/gatekeeper/fingerprint/DRM HAL：CAT_CHAR
@@ -405,8 +405,8 @@ Boot control HAL 在正常開機時也需要寫入 `misc`（`markBootSuccessful`
 * Boot HAL 對整顆磁碟（`CAT_DISK`）的寫入仍要求 OTA 視窗。
 * UFS boot LUN 的廠商自訂 ioctl 內容沒有逐一解碼；本模組以裝置節點
   （whole disk）open 檢查 + boot HAL 路徑 + OTA 視窗作防禦。
-* `bootctl` 直接用 `misc` 切換槽位時，在 open 階段就被限制；`set-active`
-  需要 OTA 視窗或 ksud -u 父行程。
+* `bootctl` 需 UID 0；直接用 `misc` 切換槽位時，在 open 階段就被限制；
+  `set-active` 需要 OTA 視窗或 ksud -u 父行程。`sgdisk` 也要求 UID 0。
 
 ---
 
@@ -422,7 +422,7 @@ Boot control HAL 在正常開機時也需要寫入 `misc`（`markBootSuccessful`
 | `BLKDISCARD`／`BLKSECDISCARD`／`BLKZEROOUT` | `before_ioctl()` 檢查 fd 的 inode 是否為受保護裝置 |
 | `reboot edl` | `before_reboot()` 阻擋 restart2 的危險參數，含 init 呼叫 |
 | `/dev/qseecom`、`/dev/smcinvoke` | 非白名單的寫入開啟（含符號連結）以 `dev_t` 阻擋；合法加密 HAL／TEE daemon 放行；以 ioctl 重新上鎖的路徑在 open 階段被擋 |
-| `bootctl set-active-boot-slot` | open 階段要求 OTA 視窗或 ksud -u 父行程 |
+| `bootctl set-active-boot-slot` | open 階段要求 UID 0，且需 OTA 視窗或 ksud -u 父行程 |
 | Boot control HAL `setActiveBootSlot` | `write`／`pwrite64` 的 `misc` 中繼資料檢查阻擋 priority 變更 |
 | 模組腳本 `customize.sh`／`post-fs-data.sh`／`service.sh` | Shell／直譯器不在白名單；ksud 例外要求管理器祖先或 `arm boot`，且祖先 cmdline 含模組腳本路徑或 `ksud module` 時拒絕 |
 

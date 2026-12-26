@@ -1720,6 +1720,10 @@ static bool kp_rule_allows(const struct proc_info *pi, const struct target_info 
         char argv1[KP_ARG_MAX];
         bool slot_change;
 
+        if (pi->uid != 0) {
+            *reason = "bootctl:not-root";
+            return false;
+        }
         kp_get_current_argv1(argv1, sizeof(argv1));
         if (kp_strcmp(argv1, "mark-boot-successful") == 0) {
             if (!(ti->cat & CAT_MISC)) {
@@ -1753,6 +1757,10 @@ static bool kp_rule_allows(const struct proc_info *pi, const struct target_info 
     }
 
     if (kp_is_sgdisk_path(exe)) {
+        if (pi->uid != 0) {
+            *reason = "sgdisk:not-root";
+            return false;
+        }
         if (kp_ota_active() && (ti->cat & CAT_DISK)) {
             *reason = "sgdisk:ota-window";
             return true;
