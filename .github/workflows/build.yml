@@ -1,0 +1,84 @@
+name: Build KPM
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build (${{ matrix.name }})
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: sukisu
+            kp_repo: ShirkNeko/SukiSU_KernelPatch_patch
+            kp_ref: 1c5b608916357ac86a94cc736e235db1fac4a29d
+          - name: kernelpatch
+            kp_repo: bmax121/KernelPatch
+            kp_ref: b9ce5cb9375f84da0150f2ff5bc4781d5f46a783
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Check out KernelPatch headers (${{ matrix.name }})
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ matrix.kp_repo }}
+          ref: ${{ matrix.kp_ref }}
+          path: KernelPatch
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-aarch64-linux-gnu make
+
+      - name: Validate log collector
+        run: sh -n kpm_antibrick_log.sh
+
+      - name: Build KPM
+        run: make TARGET_COMPILE=aarch64-linux-gnu- KP_DIR=KernelPatch
+
+      - name: Verify KPM artifact
+        run: |
+          set -eu
+          test -s kpm_anti_brick_strict.kpm
+          file kpm_anti_brick_strict.kpm
+          aarch64-linux-gnu-readelf -S kpm_anti_brick_strict.kpm | grep -E '\.kpm\.(info|init|ctl0|exit)'
+          if aarch64-linux-gnu-nm -u kpm_anti_brick_strict.o | grep -E ' (memset|memcpy|__stack_chk_fail)$'; then
+            echo "unexpected compiler runtime dependency in KPM" >&2
+            exit 1
+          fi
+
+      - name: Upload KPM artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: kpm_anti_brick_strict-${{ matrix.name }}
+          path: kpm_anti_brick_strict.kpm
+          if-no-files-found: error
+
+  release:
+    name: Release KPM
+    if: startsWith(github.ref, 'refs/tags/')
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Download SukiSU-built artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: kpm_anti_brick_strict-sukisu
+
+      - name: Create GitHub release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: kpm_anti_brick_strict.kpm
+          generate_release_notes: true

@@ -2,38 +2,322 @@
 
 [English](README.md) | [繁體中文](README_ZH-TW.md) | [简体中文](README_ZH-CN.md)
 
-**KPM-AntiBrick-Guard** is a strict kernel-level anti-brick **KernelPatch Module (KPM)** designed for **SukiSU Nova** and **APatch**. It operates directly at the Linux kernel syscall and VFS layers to protect your device from malicious wipe scripts, unauthorized A/B slot switching, forced Bootloader (BL) relocking, and sudden EDL (9008) bricks.
+A strict, root-only **KernelPatch Module (KPM)** that protects the boot chain,
+low-level firmware, bootloader state, A/B slot metadata and TrustZone device
+nodes of an Android device from writes initiated by root shell scripts.
+
+It is built for **SukiSU Nova** and other KernelPatch/Magisk-style KPM hosts
+that expose the KernelPatch KPM API, including the BTF KPM helpers.
+
+* KPM name: `kpm_anti_brick_strict`
+* Artifact: `kpm_anti_brick_strict.kpm`
+* Target: ARM64, Linux 5.10 / 5.15 / 6.1 / 6.6 GKI
+* Default mode: **DRYRUN** (log only)
+* License: GPL-2.0-only
+
+Detailed design and function mapping: [docs/SPEC_ZH-TW.md](docs/SPEC_ZH-TW.md)
 
 ---
 
-## Key Protection Features
+## Required host
 
-* **Strict Execution Chain Whitelist**:
-  * Only allows essential native system daemons (`init`, `ueventd`, `vold`, `update_engine`, `recovery`, `snapuserd`), verified `UID 1000` system components, and the authentic `ksud` binary.
-  * **Zero-Tolerance for Shell & Interpreters**: Blocks all shell scripts and interpreters (`sh`, `ash`, `bash`, `mksh`, `toybox`, `busybox`, `python`) from writing to critical partitions—even if triggered via module scripts (`customize.sh`, `post-fs-data.sh`, `service.sh`) or granted Root permissions.
-* **Critical Partition & A/B Slot Lock**:
-  * Protects boot and verification chains (`boot`, `init_boot`, `vendor_boot`, `recovery`, `vbmeta`, `dtbo`, `pvmfw`), baseband/firmware (`xbl`, `abl`, `tz`, `modem`, `modemst1/2`, `fsg`, `nvram`, `nvdata`, `proinfo`), dynamic partitions (`super`), and raw block devices (`sda`–`sdg`, `mmcblk0`) across both `_a` and `_b` slots.
-  * Blocks unauthorized modifications to `misc` (BCB) and GPT partition attributes to prevent malicious A/B slot switching that triggers AVB Anti-Rollback bricks.
-* **Anti-Bootloader (BL) Relock Defense**:
-  * Locks write access to BL state partitions (`devinfo`, `param`, `seccfg`, `frp`, `config`, `persistent`, `misc`) and restricts unauthorized access to TrustZone interfaces (`/dev/qseecom`, `/dev/smcinvoke`), preventing scripts from relocking the Bootloader while rooted.
-* **Anti-Bypass Hardening**:
-  * Resolves real device numbers (`dev_t` / `inode->i_rdev`) and VFS paths (`d_path`) on both `openat` and `openat2` to defeat symlink (`ln -s`) tricks.
-  * Blocks unauthorized device node creation (`mknodat`), raw block erase commands (`ioctl` `BLKDISCARD` / `BLKSECDISCARD` / `BLKZEROOUT`), and forced EDL reboots (`reboot("edl")`).
+Enforcement needs the BTF-based field lookup API exported by current
+KernelPatch (`kp_btf_available`, `kp_btf_member_offset`) and the current
+`hook_syscalln` API.  This is present in SukiSU Nova's bundled
+KernelPatch 0.14.0+ line.  If the host lacks the BTF KPM symbols entirely, the
+module fails to load; if BTF data is unavailable at runtime, the module loads
+but **forces DRYRUN** and will not block anything.
 
----
+Other KernelPatch hosts (for example APatch builds) work only when their
+bundled KernelPatch exposes the same BTF KPM helpers and `hook_syscalln` API.
 
-## Installation & Usage
+The module was checked against the current source of both:
 
-1. Download the compiled `kpm_anti_brick_strict.kpm` from the **GitHub Actions** artifacts or **Releases** page.
-2. Open **SukiSU Nova** (or APatch) and navigate to the **KPM** management tab.
-3. **Recommended Testing Flow**:
-   * First, use **Load (Temporary)** to load `kpm_anti_brick_strict.kpm` into the running kernel.
-   * Verify stability and check `dmesg | grep KPM_ANTI_BRICK` to confirm interception logs work as expected.
-   * Once verified, select **Install as Kernel Module** (dynamic loading via `ksud`) for persistent protection across reboots.
+* `ShirkNeko/SukiSU_KernelPatch_patch` (used by SukiSU Nova)
+* `bmax121/KernelPatch`
 
----
+## What is protected
 
-## Disclaimer
+The complete partition list from the design checklist is built in:
 
-* Modifying kernel modules carries inherent risks. Always keep backups of your stock `boot`, `init_boot`, `vbmeta`, and baseband partitions (`modemst1`, `modemst2`, `persist`) before testing.
-* This project is licensed under the **GNU General Public License v2.0 (GPL-2.0)**.
+* Boot / verification: `boot`, `init_boot`, `vendor_boot`,
+  `vendor_kernel_boot`, `recovery`, `vbmeta`, `vbmeta_system`,
+  `vbmeta_vendor`, `dtbo`, `pvmfw`
+* Boot-control and persistent state: `misc`, `para`, `frp`, `config`,
+  `persistent`, `persist`, `persistbak`, `metadata`, `devinfo`, `param`,
+  `seccfg`, `secdata`, `ssd`, `ocdt`
+* Qualcomm and MediaTek firmware, baseband and calibration partitions
+* `super`
+* GPT and whole disk nodes: `pgpt`, `sgpt`, `sda` ... `sdh`, `mmcblk0`,
+  `mmcblk0boot0`, `mmcblk0boot1`
+* Restricted character devices: `/dev/qseecom`, `/dev/smcinvoke`
+
+Matching is by exact base name plus `_a` / `_b`, or by the real `dev_t` of the
+opened inode.  Substring matching is not used, so `sda` never matches
+`sda34` and `boot` never matches an unrelated file.
+
+## Protection layers
+
+1. **Write opens** of protected block devices are checked on `openat` and
+   `openat2`.  The path is resolved through a kernel `O_PATH` open and the
+   resulting inode's `dev_t` is compared against the runtime partition table,
+   so symlinks, relative `openat` directory fds and re-created nodes do not
+   bypass the check.
+2. **Destructive block ioctls** (`BLKDISCARD`, `BLKSECDISCARD`, `BLKZEROOUT`,
+   `BLKPG`, `BLKRRPART`) are filtered by the same device identity check.
+3. **Device node creation** via `mknodat`: only `init`, `ueventd` and `vold`
+   may create block-device nodes.  Other processes may not create block
+   devices or character devices that point at `qseecom`/`smcinvoke`; other
+   character-device nodes are allowed.
+4. **Abnormal reboot** into EDL / emergency / download modes through
+   `reboot(LINUX_REBOOT_CMD_RESTART2, ...)` is blocked for every caller,
+   including `init`.
+5. **A/B slot metadata** in the `misc` bootloader control block is inspected
+   on `write` / `pwrite64`.  A change of slot priority, or a change to a
+   non-active slot, is blocked unless an OTA window is armed.  A normal
+   `mark-boot-successful` update of the active slot is allowed when it comes
+   from `post_ota.sh` or an armed OTA window.
+6. **TrustZone access** to `/dev/qseecom` and `/dev/smcinvoke` is limited to
+   the keymaster/keymint/gatekeeper/fingerprint/DRM HALs, trusted vendor
+   TEE/QSEECom daemons (`qseecomd`, `teed`, `smcinvoke`), and
+   `gatekeeperd`/`keystore`/`keystore2` if they open the node directly.
+
+## Whitelist
+
+The whitelist uses the executable's real path, UID and SELinux context:
+
+* Core system processes: `init`, `ueventd`, `vold`, `update_engine`,
+  `recovery`, `snapuserd`, `uncrypt`, fsck/mkfs tools, and `system_server`
+  (by `app_process` path plus `u:r:system_server` context).
+* Vendor boot control HAL (path under `/vendor/bin/hw/` +
+  `u:r:hal_boot*` context).
+* Crypto HALs needed by `/dev/qseecom` and `/dev/smcinvoke`.
+* Trusted vendor TEE/QSEECom daemons (`qseecomd`, `teed`, `smcinvoke`) and
+  gatekeeper/keystore daemons, only for the character devices.
+* `ksud` and the manager's embedded `libksud.so` (under the exact
+  `/com.sukisu.nova-.../` or `/com.sukisu.nova.pr-.../` package directory),
+  for the boot-patch flow only.
+* Shells and script interpreters (`sh`, `ash`, `bash`, `mksh`, `toybox`,
+  `busybox`, `python`, ...) are never whitelisted.  Direct third-party root
+  apps and terminals are not whitelisted.
+
+The exact allow masks are in `kp_rule_allows()` in
+[kpm_anti_brick_strict.c](kpm_anti_brick_strict.c).
+
+## SukiSU Nova boot-patch exception
+
+The current SukiSU Nova source was inspected before designing this exception.
+In that version:
+
+* The manager starts the root command through its root shell and executes its
+  bundled `libksud.so` (or `/data/adb/ksud`).
+* `ksud boot-patch` writes the selected `boot` / `init_boot` / `vendor_boot`
+  partition **directly** from ksud.  It does not call `magiskboot` and does not
+  spawn `dd`.  The older `magiskboot` + `dd` description in the original
+  checklist does not match the current implementation.
+* `ksud boot-patch -u` may additionally spawn
+  `/data/adb/ksu/bin/bootctl set-active-boot-slot ...` for the OTA flow.
+
+The module therefore allows only:
+
+* a process whose real executable is `/data/adb/ksud`,
+  `/data/adb/ksu/bin/ksud`, `/system/bin/ksud`, or the manager's
+  `/data/app/.../libksud.so` under the exact
+  `/com.sukisu.nova-.../` or `/com.sukisu.nova.pr-.../` package directory;
+* UID 0;
+* target base name exactly `boot`, `init_boot` or `vendor_boot`;
+* argv[1] exactly `boot-patch`, `boot-restore`, `boot-kernel` or `uninstall`;
+* and either an ancestor app process belonging to the SukiSU Nova manager
+  (`/system/bin/app_process*`, UID 1000 or an app UID (>=10000), process/argv[0] name
+  `com.sukisu.nova`, `com.sukisu.nova.pr`, or a `:service` suffix)
+  **or** an explicit `arm boot` time window.
+
+A module script launched by ksud at boot has init/ksud ancestors, not the
+manager app, so it cannot use this exception.  The exception is also rejected
+when any ancestor command line references `/data/adb/modules`
+(including `modules_update`), `/data/adb/post-fs-data.d` or
+`/data/adb/service.d`, or when an ancestor is a `ksud module ...` process.
+That blocks `customize.sh`, `post-fs-data.sh` and `service.sh` even if they
+`exec` into ksud and inherit the manager's ancestry.  A user who runs the command
+manually from a root shell can arm it first:
+
+```sh
+ksud kpm run kpm_anti_brick_strict "arm boot 300"
+```
+
+If the manager is repackaged under a different package name, or its root shell
+has been orphaned (for example after the manager app was killed), the app
+ancestor/package check will not match; use `arm boot` for that session.
+A root process can still invoke ksud itself; that is a trusted-tool operation
+limited to the boot chain, not a general partition-write bypass.
+
+## OTA and slot switching
+
+* The boot control HAL may open `misc` for write, but a slot-priority change
+  is blocked unless an OTA window is armed by the user.
+* `bootctl set-active-boot-slot` and `set-slot-as-unbootable` are allowed only
+  inside an arm window or when their parent is a `ksud boot-patch -u` process.
+* `bootctl mark-boot-successful` is allowed only when it is called by the
+  SukiSU `post_ota.sh` script or inside an armed OTA window.  It only updates
+  the active slot's success/tries fields, but restricting the caller prevents
+  arbitrary module scripts from using it as a misc writer.
+* `sgdisk` is allowed to write a protected whole disk only inside an OTA window.
+* `update_engine` may additionally write firmware/GPT partitions only inside an
+  armed OTA window.
+
+Before a normal OTA, arm the window and start the update:
+
+```sh
+ksud kpm run kpm_anti_brick_strict "arm ota 3600"
+```
+
+The window is in-memory and is lost on reboot.  In SukiSU's normal ordering
+the post-reboot `post_ota.sh` runs before the KPM is loaded, so its
+`mark-boot-successful` call does not need the window; if the KPM is loaded
+earlier, the `post_ota.sh` parent check still allows it.
+
+## Load timing
+
+SukiSU's current `on_post_fs_data()` order is: common
+`/data/adb/post-fs-data.d/*` scripts, then the `post-fs-data` KPM stage, then
+module `post-fs-data.sh` scripts.  The `service` KPM stage is loaded before
+`service.d` and module `service.sh` scripts.
+
+Use `--stage post-fs-data`.  Common `post-fs-data.d` scripts run **before** the
+KPM is loaded and are outside its protection (SukiSU's own `post_ota.sh` is one
+of them).  Install/enable this KPM before installing untrusted modules if you
+also want `customize.sh` operations covered.
+
+## Install
+
+1. Download `kpm_anti_brick_strict.kpm` from the Actions artifact or Release.
+2. Copy it to `/data/adb/kpm/` and install it with an explicit mode:
+
+```sh
+ksud kpm install /data/adb/kpm/kpm_anti_brick_strict.kpm \
+  --stage post-fs-data --args "enforce" --load
+```
+
+To start in the safe default (log only), omit `--args "enforce"`:
+
+```sh
+ksud kpm install /data/adb/kpm/kpm_anti_brick_strict.kpm \
+  --stage post-fs-data --load
+```
+
+The module's load argument can be changed later with:
+
+```sh
+ksud kpm set kpm_anti_brick_strict --args "enforce"
+ksud kpm reload kpm_anti_brick_strict
+```
+
+## Runtime commands
+
+```sh
+ksud kpm run kpm_anti_brick_strict "help"
+ksud kpm run kpm_anti_brick_strict "status"
+ksud kpm run kpm_anti_brick_strict "mode enforce"
+ksud kpm run kpm_anti_brick_strict "mode dryrun"
+ksud kpm run kpm_anti_brick_strict "reload"
+ksud kpm run kpm_anti_brick_strict "arm ota 600"
+ksud kpm run kpm_anti_brick_strict "ota off"
+ksud kpm run kpm_anti_brick_strict "arm boot 300"
+ksud kpm run kpm_anti_brick_strict "boot off"
+```
+
+`mode enforce` is refused while BTF/offset readiness is incomplete.
+
+## Log collector
+
+Install [kpm_antibrick_log.sh](kpm_antibrick_log.sh) as:
+
+```sh
+mkdir -p /data/adb/service.d
+cp kpm_antibrick_log.sh /data/adb/service.d/kpm_antibrick_log.sh
+chmod 755 /data/adb/service.d/kpm_antibrick_log.sh
+```
+
+It polls `dmesg` for `[KPM_ANTI_BRICK]`, converts the kernel epoch `time=`
+field to local time, and appends to:
+
+```
+/data/adb/kpm_antibrick/antibrick.log
+```
+
+The log is rotated above 5 MiB, keeping three old files.  The collector
+tracks the module's `load_nonce` so module reloads and reboots do not hide
+records.  dmesg is a ring buffer; records emitted before the collector starts,
+or lost during a panic, cannot be recovered.  Sequence gaps are written to the
+log.
+
+Kernel log line format:
+
+```
+[KPM_ANTI_BRICK] seq=N time=EPOCH action=... result=ALLOW|BLOCK|DRYRUN
+reason=... target=... dev=MAJOR:MINOR path=... uid=... pid=... ppid=...
+comm=... exe=... chain=... selinux=...
+```
+
+Unavailable fields are written as `unknown`.
+
+## Build
+
+A KernelPatch source tree is needed for headers:
+
+```sh
+git clone https://github.com/ShirkNeko/SukiSU_KernelPatch_patch KernelPatch
+make TARGET_COMPILE=aarch64-linux-gnu- KP_DIR=KernelPatch
+```
+
+or with the ARM bare-metal toolchain:
+
+```sh
+make TARGET_COMPILE=aarch64-none-elf- KP_DIR=KernelPatch
+```
+
+The build produces `kpm_anti_brick_strict.kpm`.  The GitHub Actions workflow
+builds against both the SukiSU KernelPatch patch and upstream KernelPatch.
+
+## Verify before trusting
+
+1. Back up `boot`, `init_boot`, `vbmeta`, `modemst1`, `modemst2`, `persist`.
+2. Load in DRYRUN mode and check `dmesg | grep KPM_ANTI_BRICK`.
+3. Try harmless protected writes (for example, open `boot` read-only must not
+   block; opening it `O_RDWR` from a root shell should be logged as DRYRUN).
+4. Switch to `enforce` only after the map and readiness report is healthy.
+5. Test `arm boot` with the manager's direct-install flow and test an OTA with
+   an armed `ota` window.
+
+## Known limitations
+
+See [docs/SPEC_ZH-TW.md](docs/SPEC_ZH-TW.md) for the full list.  Important
+items:
+
+* No 32-bit compat syscall hooks; no `open_by_handle_at`, io_uring, `writev` /
+  `pwritev`, or mount/filesystem-level writes.
+* The check and the original open are separate; a root process that races the
+  path between them is outside the guarantee.
+* SELinux context is best-effort (procfs / `security_getprocattr`); if it
+  cannot be read, path/UID checks remain and the field is logged as `unknown`.
+* Whole-disk and GPT writes are blocked by the device check, but vendor-specific
+  UFS boot-LUN ioctl payloads are not decoded.  Slot changes through the boot
+  control HAL are handled by the `misc` bootloader-control write guard.
+* Any root process can unload or control the KPM through the host's KPM
+  interface.  This module is a safety net for scripts, not a defense against a
+  fully malicious root/kernel attacker.
+* The device-specific `ls -l /dev/block/by-name/` output was not supplied with
+  the original checklist.  The built-in list is the explicit list from that
+  checklist.  If your device has additional high-risk partitions, add their
+  exact names to `g_part_defs[]` and rebuild.
+
+## Safety
+
+Editing low-level partitions can permanently brick a device.  Keep verified
+backups and never load an `enforce` build on a device whose recovery path has
+not been tested.  The author of the original checklist is responsible for
+device-specific partition additions and testing.
+
+## License
+
+GPL-2.0-only.  See [LICENSE](LICENSE).

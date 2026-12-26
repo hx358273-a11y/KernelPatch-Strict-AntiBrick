@@ -1,39 +1,300 @@
-# KPM-AntiBrick-Guard（核心級防格機模組）
+# KPM-AntiBrick-Guard
 
 [English](README.md) | [繁體中文](README_ZH-TW.md) | [简体中文](README_ZH-CN.md)
 
-**KPM-AntiBrick-Guard** 是一款專為 **SukiSU Nova** 與 **APatch** 設計的嚴格核心級防格機 **KernelPatch 模組（KPM）**。本模組直接運作於 Linux 核心系統呼叫（Syscall）與虛擬檔案系統（VFS）層級，全方位防禦惡意格機腳本、隨意切換 A/B 槽位、強行回鎖 Bootloader（BL）以及惡意觸發 9008（EDL）變磚。
+一個嚴格、僅限 Root 使用的 **KernelPatch 模組（KPM）**，用來阻止 Root Shell
+腳本寫入 Android 裝置的開機鏈、底層韌體、Bootloader 狀態、A/B 槽位中繼資料與
+TrustZone 裝置節點。
+
+專為 **SukiSU Nova** 與其他提供 KernelPatch KPM API（含 BTF KPM 輔助函式）的
+KernelPatch／Magisk 類 KPM 宿主設計。
+
+* 模組名稱：`kpm_anti_brick_strict`
+* 產物：`kpm_anti_brick_strict.kpm`
+* 目標：ARM64、Linux 5.10／5.15／6.1／6.6 GKI
+* 預設模式：**DRYRUN**（只記錄、不攔截）
+* 授權：GPL-2.0-only
+
+完整設計與函式對照： [docs/SPEC_ZH-TW.md](docs/SPEC_ZH-TW.md)
 
 ---
 
-## 核心防護機制
+## 宿主需求
 
-* **嚴格白名單與執行鏈隔離**：
-  * 僅放行核心底層系統進程（`init`、`ueventd`、`vold`、`update_engine`、`recovery`、`snapuserd`）、經過驗證的 `UID 1000` 系統原生元件，以及 `ksud` 主程式本體。
-  * **一刀切封殺 Shell 與腳本直譯器**：嚴格禁止所有直譯器（`sh`、`ash`、`bash`、`mksh`、`toybox`、`busybox`、`python` 等）寫入高危分區——即使該 `.sh` 腳本是透過刷入模組（`customize.sh`、`post-fs-data.sh`、`service.sh`）拉起，或已取得第三方 Root 授權，一律在核心層直接攔截。
-* **全分區與 A/B 槽位切換保護**：
-  * 涵蓋引導與驗證鏈（`boot`、`init_boot`、`vendor_boot`、`recovery`、`vbmeta`、`dtbo`、`pvmfw`）、底層韌體與基帶（`xbl`、`abl`、`tz`、`modem`、`modemst1/2`、`fsg`、`nvram`、`nvdata`、`proinfo`）、動態分區（`super`）與整顆字庫（`sda`–`sdg`、`mmcblk0`），自動完整覆蓋 `_a` 與 `_b` 雙槽位。
-  * 封鎖對 `misc`（BCB 控制塊）與 GPT 分區表屬性的非授權寫入，防止惡意腳本隨意切換活躍槽位（Active Slot）而觸發 AVB 防回滾變磚。
-* **防惡意「純 Shell 回鎖 Bootloader（BL）」**：
-  * 鎖死儲存 BL 解鎖狀態的專屬分區（`devinfo`、`param`、`seccfg`、`frp`、`config`、`persistent`、`misc`）寫入權限，並限制非白名單進程存取 TrustZone 介面（`/dev/qseecom`、`/dev/smcinvoke`），杜絕在 Root 狀態下被強行回鎖 BL 導致無法開機且無法進 Fastboot 救磚的風險。
-* **底層繞過手段防禦**：
-  * 同時掛鉤 `openat` 與 `openat2`，在檔案開啟後直接比對目標設備號（`dev_t` / `inode->i_rdev`）與真實 VFS 路徑（`d_path`），徹底防範軟連結（`ln -s`）繞過。
-  * 攔截非授權建立塊設備節點（`mknodat`）、底層物理擦除指令（`ioctl` `BLKDISCARD` / `BLKSECDISCARD` / `BLKZEROOUT`），以及帶入 `"edl"` 等異常參數的強制重啟（`reboot`）。
+實際攔截需要目前 KernelPatch 提供的 BTF 欄位查詢 API
+（`kp_btf_available`、`kp_btf_member_offset`）與 `hook_syscalln` API。
+SukiSU Nova 內建的 KernelPatch 0.14.0+ 系列已具備。若宿主完全沒有匯出 BTF
+KPM 符號，模組會載入失敗；若是執行期取不到 BTF 資料，模組仍可載入，但會
+**強制 DRYRUN**，不會阻擋任何操作。
 
----
+其他 KernelPatch 宿主（例如 APatch 組建）只有在內建的 KernelPatch 同樣匯出
+BTF KPM 輔助函式與 `hook_syscalln` API 時才能載入。
 
-## 安裝與使用建議
+本模組已分別對以下兩份原始碼驗證可編譯：
 
-1. 前往本倉庫的 **GitHub Actions** 編譯產物（Artifacts）或 **Releases** 頁面下載編譯好的 `kpm_anti_brick_strict.kpm`。
-2. 打開 **SukiSU Nova**（或 APatch），進入 **KPM** 管理頁面。
-3. **建議安全測試流程**：
-   * 先選擇 **臨時載入（跟隨內核）** 載入 `kpm_anti_brick_strict.kpm`。
-   * 透過 `dmesg | grep KPM_ANTI_BRICK` 確認核心日誌與攔截功能運作正常且無異常。
-   * 確認穩定後，再選擇 **安裝為核心模組**（透過 `ksud` 動態載入），即可實現開機自動防護。
+* `ShirkNeko/SukiSU_KernelPatch_patch`（SukiSU Nova 使用）
+* `bmax121/KernelPatch`
 
----
+## 保護範圍
 
-## 注意事項與授權
+規格書列出的分區已內建於模組：
 
-* 核心層操作具備一定風險，測試前請務必備份原廠 `boot`、`init_boot`、`vbmeta` 以及基帶相關分區（`modemst1`、`modemst2`、`persist`）。
-* 本專案採用 **GNU General Public License v2.0 (GPL-2.0)** 開源授權。
+* 開機與驗證鏈：`boot`、`init_boot`、`vendor_boot`、
+  `vendor_kernel_boot`、`recovery`、`vbmeta`、`vbmeta_system`、
+  `vbmeta_vendor`、`dtbo`、`pvmfw`
+* 啟動控制與持久狀態：`misc`、`para`、`frp`、`config`、
+  `persistent`、`persist`、`persistbak`、`metadata`、`devinfo`、`param`、
+  `seccfg`、`secdata`、`ssd`、`ocdt`
+* 高通與聯發科韌體、基帶與校準分區
+* `super`
+* GPT 與整顆磁碟節點：`pgpt`、`sgpt`、`sda` ... `sdh`、`mmcblk0`、
+  `mmcblk0boot0`、`mmcblk0boot1`
+* 受限字元裝置：`/dev/qseecom`、`/dev/smcinvoke`
+
+比對方式為精確的基底名稱加上 `_a`／`_b`，或以實際開啟 inode 的 `dev_t`
+比對。**不使用子字串比對**，因此 `sda` 不會誤中 `sda34`，`boot` 也不會誤中
+無關檔案。
+
+## 防護層次
+
+1. **寫入開啟**：在 `openat` 與 `openat2` 攔截受保護塊裝置的寫入開啟。
+   路徑會先透過核心 `O_PATH` 開啟解析，再比對 inode 的 `dev_t` 與執行期分區
+   表，因此符號連結、相對路徑的 `dfd`、重新建立的節點都無法繞過。
+2. **破壞性區塊 ioctl**：`BLKDISCARD`、`BLKSECDISCARD`、`BLKZEROOUT`、
+   `BLKPG`、`BLKRRPART` 會用同一套裝置身分比對過濾。
+3. **裝置節點建立**：`mknodat` 僅允許 `init`、`ueventd`、`vold` 建立塊裝置
+   節點。其他行程不得建立塊裝置，也不得建立指向 `qseecom`／`smcinvoke` 的
+   字元裝置；其他字元裝置節點允許。
+4. **異常重開機**：透過 `reboot(LINUX_REBOOT_CMD_RESTART2, ...)` 進入
+   EDL／emergency／download 模式，對**所有呼叫者**（包含 `init`）一律阻擋。
+5. **A/B 槽位中繼資料**：在 `write`／`pwrite64` 檢查 `misc` 中的
+   bootloader control block。槽位優先權變更、或非目前槽位被修改，除非已開啟
+   OTA 視窗，否則阻擋；來自 `post_ota.sh` 或 OTA 視窗的正常
+   `mark-boot-successful` 更新目前槽位成功旗標則允許。
+6. **TrustZone 存取**：`/dev/qseecom` 與 `/dev/smcinvoke` 僅允許
+   keymaster／keymint／gatekeeper／指紋／DRM HAL，受信任的廠商 TEE／QSEECom
+   daemon（`qseecomd`、`teed`、`smcinvoke`），以及直接開啟節點的
+   `gatekeeperd`／`keystore`／`keystore2`。
+
+## 白名單
+
+白名單以執行檔真實路徑、UID 與 SELinux Context 判斷：
+
+* 核心系統行程：`init`、`ueventd`、`vold`、`update_engine`、
+  `recovery`、`snapuserd`、`uncrypt`、fsck／mkfs 工具，以及
+  `system_server`（以 `app_process` 路徑加 `u:r:system_server` context 判斷）。
+* 廠商 boot control HAL（`/vendor/bin/hw/` 路徑加 `u:r:hal_boot*` context）。
+* 需要 `/dev/qseecom`、`/dev/smcinvoke` 的加密 HAL。
+* 受信任的廠商 TEE／QSEECom daemon（`qseecomd`、`teed`、`smcinvoke`）與
+  gatekeeper／keystore daemon，但僅限字元裝置。
+* `ksud` 與管理器內嵌的 `libksud.so`（位於精確的 `/com.sukisu.nova-.../`
+  或 `/com.sukisu.nova.pr-.../` 套件目錄），僅限 boot-patch 流程。
+* Shell 與腳本直譯器（`sh`、`ash`、`bash`、`mksh`、`toybox`、
+  `busybox`、`python` ...）永不列入白名單。第三方 Root App 與終端機也不
+  列入。
+
+完整允許遮罩位於 [kpm_anti_brick_strict.c](kpm_anti_brick_strict.c) 的
+`kp_rule_allows()`。
+
+## SukiSU Nova boot-patch 例外
+
+設計例外前已先查證 SukiSU Nova 原始碼。目前版本的行為是：
+
+* 管理器透過 Root Shell 執行內嵌的 `libksud.so`（或 `/data/adb/ksud`）。
+* `ksud boot-patch` 由 ksud **直接**寫入所選的 `boot`／`init_boot`／
+  `vendor_boot` 分區，沒有呼叫 `magiskboot`，也沒有另開 `dd`。原規格書中
+  「呼叫 magiskboot 或 dd」的描述與目前實作不符。
+* `ksud boot-patch -u` 另外可能啟動
+  `/data/adb/ksu/bin/bootctl set-active-boot-slot ...` 來處理 OTA。
+
+因此模組只允許：
+
+* 真實執行檔為 `/data/adb/ksud`、`/data/adb/ksu/bin/ksud`、
+  `/system/bin/ksud`，或 `/data/app/.../libksud.so` 且位於精確的
+  `/com.sukisu.nova-.../` 或 `/com.sukisu.nova.pr-.../` 套件目錄；
+* UID 0；
+* 目標基底名稱精確為 `boot`、`init_boot`、`vendor_boot`；
+* argv[1] 精確為 `boot-patch`、`boot-restore`、`boot-kernel` 或
+  `uninstall`；
+* 且父行程鏈中存在 SukiSU Nova 管理器 App 行程（`/system/bin/app_process*`、
+  UID 1000 或 App UID（>=10000），行程名稱／argv[0] 為 `com.sukisu.nova`、
+  `com.sukisu.nova.pr` 或加上 `:service` 後綴），**或**已用 `arm boot`
+  開啟時間視窗。
+
+由 ksud 在開機時啟動的模組腳本，其祖先是 init／ksud，不是管理器 App，因此
+無法使用這個例外。若任何祖先的 cmdline 含 `/data/adb/modules`（含
+`modules_update`）、`/data/adb/post-fs-data.d` 或 `/data/adb/service.d`，
+或祖先是 `ksud module ...` 行程，也會拒絕管理器例外。這可擋下
+`customize.sh`、`post-fs-data.sh`、`service.sh` 直接呼叫或 `exec` 成 ksud 的
+情況。若使用者從 Root Shell 手動執行，可先開啟時間視窗：
+
+```sh
+ksud kpm run kpm_anti_brick_strict "arm boot 300"
+```
+
+若管理器被重新打包成其他套件名稱，或 Root Shell 已成為孤兒（例如管理器
+App 被終止），祖先鏈／套件檢查就不會匹配；這種情況請使用 `arm boot`。
+
+Root 行程仍可自行呼叫 ksud；這是受信任工具的操作，且被限制在開機鏈，不是
+任意分區寫入的繞過管道。
+
+## OTA 與槽位切換
+
+* Boot control HAL 可以開啟 `misc` 寫入，但槽位優先權變更必須先由使用者開啟
+  OTA 視窗。
+* `bootctl set-active-boot-slot` 與 `set-slot-as-unbootable` 僅允許在 OTA
+  視窗內，或父行程是 `ksud boot-patch -u` 時執行。
+* `bootctl mark-boot-successful` 僅允許由 SukiSU 的 `post_ota.sh` 腳本呼叫，
+  或在 OTA 視窗內執行（只更新目前槽位的 success／tries 欄位）。限制呼叫者
+  可避免任意模組腳本把它當成 misc 寫入工具。
+* `sgdisk` 僅允許在 OTA 視窗內寫入受保護的整顆磁碟。
+* `update_engine` 僅在 OTA 視窗內額外允許寫入韌體／GPT 分區。
+
+一般 OTA 前請先開啟視窗：
+
+```sh
+ksud kpm run kpm_anti_brick_strict "arm ota 3600"
+```
+
+視窗存在於記憶體，重開機後消失。在 SukiSU 的一般順序下，重開機後的
+`post_ota.sh` 會在 KPM 載入前執行，所以它的 `mark-boot-successful` 不需要
+視窗；若 KPM 提前載入，`post_ota.sh` 父行程檢查仍會放行。
+
+## 載入時序
+
+SukiSU 目前 `on_post_fs_data()` 的順序是：先執行一般
+`/data/adb/post-fs-data.d/*` 腳本，再載入 `post-fs-data` 階段 KPM，最後才
+執行模組的 `post-fs-data.sh`。`service` 階段 KPM 則在 `service.d` 與模組
+`service.sh` 之前載入。
+
+請使用 `--stage post-fs-data`。一般 `post-fs-data.d` 腳本在 KPM 載入**之前**
+執行，不在本模組保護範圍內（SukiSU 自己的 `post_ota.sh` 就是其中之一）。
+若也要保護 `customize.sh` 的安裝操作，請先安裝並載入本 KPM，再安裝其他模組。
+
+## 安裝
+
+1. 從 Actions Artifact 或 Release 下載 `kpm_anti_brick_strict.kpm`。
+2. 複製到 `/data/adb/kpm/`，並以明確模式安裝：
+
+```sh
+ksud kpm install /data/adb/kpm/kpm_anti_brick_strict.kpm \
+  --stage post-fs-data --args "enforce" --load
+```
+
+若要先以安全預設值（只記錄）載入，省略 `--args "enforce"`：
+
+```sh
+ksud kpm install /data/adb/kpm/kpm_anti_brick_strict.kpm \
+  --stage post-fs-data --load
+```
+
+之後可用下列指令修改載入參數：
+
+```sh
+ksud kpm set kpm_anti_brick_strict --args "enforce"
+ksud kpm reload kpm_anti_brick_strict
+```
+
+## 執行期指令
+
+```sh
+ksud kpm run kpm_anti_brick_strict "help"
+ksud kpm run kpm_anti_brick_strict "status"
+ksud kpm run kpm_anti_brick_strict "mode enforce"
+ksud kpm run kpm_anti_brick_strict "mode dryrun"
+ksud kpm run kpm_anti_brick_strict "reload"
+ksud kpm run kpm_anti_brick_strict "arm ota 600"
+ksud kpm run kpm_anti_brick_strict "ota off"
+ksud kpm run kpm_anti_brick_strict "arm boot 300"
+ksud kpm run kpm_anti_brick_strict "boot off"
+```
+
+BTF／offset 尚未就緒時，`mode enforce` 會被拒絕。
+
+## 日誌收集腳本
+
+將 [kpm_antibrick_log.sh](kpm_antibrick_log.sh) 安裝到：
+
+```sh
+mkdir -p /data/adb/service.d
+cp kpm_antibrick_log.sh /data/adb/service.d/kpm_antibrick_log.sh
+chmod 755 /data/adb/service.d/kpm_antibrick_log.sh
+```
+
+腳本會輪詢 `dmesg` 中的 `[KPM_ANTI_BRICK]`，把核心的 epoch `time=` 換算為
+本地時間，寫入：
+
+```
+/data/adb/kpm_antibrick/antibrick.log
+```
+
+日誌超過 5 MiB 會輪替，保留三份舊檔。腳本會追蹤模組的 `load_nonce`，避免
+模組重新載入或重開機後漏記。`dmesg` 是環形緩衝區；收集器啟動前的紀錄、
+或恐慌時遺失的紀錄無法補回。序列跳號時會寫入提示。
+
+核心日誌格式：
+
+```
+[KPM_ANTI_BRICK] seq=N time=EPOCH action=... result=ALLOW|BLOCK|DRYRUN
+reason=... target=... dev=MAJOR:MINOR path=... uid=... pid=... ppid=...
+comm=... exe=... chain=... selinux=...
+```
+
+取不到的欄位會寫成 `unknown`。
+
+## 建置
+
+需要 KernelPatch 原始碼提供標頭檔：
+
+```sh
+git clone https://github.com/ShirkNeko/SukiSU_KernelPatch_patch KernelPatch
+make TARGET_COMPILE=aarch64-linux-gnu- KP_DIR=KernelPatch
+```
+
+或使用 ARM 裸機工具鏈：
+
+```sh
+make TARGET_COMPILE=aarch64-none-elf- KP_DIR=KernelPatch
+```
+
+產物為 `kpm_anti_brick_strict.kpm`。GitHub Actions 會分別對 SukiSU 的
+KernelPatch patch 與上游 KernelPatch 建置。
+
+## 信任前請先驗證
+
+1. 備份 `boot`、`init_boot`、`vbmeta`、`modemst1`、`modemst2`、`persist`。
+2. 以 DRYRUN 模式載入，檢查 `dmesg | grep KPM_ANTI_BRICK`。
+3. 嘗試無害的受保護寫入（例如唯讀開啟 `boot` 不應被擋；從 Root Shell 以
+   `O_RDWR` 開啟應被記錄為 DRYRUN）。
+4. 確認 partition map 與 readiness 都正常後，再切換為 `enforce`。
+5. 用 `arm boot` 測試管理器的直接安裝流程，並在開啟 `ota` 視窗後測試 OTA。
+
+## 已知限制
+
+完整清單見 [docs/SPEC_ZH-TW.md](docs/SPEC_ZH-TW.md)。重要項目：
+
+* 未攔截 32 位元 compat syscall、`open_by_handle_at`、io_uring、`writev`／
+  `pwritev`，也未攔截掛載後的檔案系統層寫入。
+* 檢查與原始 open 是兩個階段；能在那之間競速替換路徑的 Root 行程，不在
+  保證範圍內。
+* SELinux context 為盡力而為（procfs／`security_getprocattr`）；讀不到時多數
+  行程仍會用路徑／UID 判斷，並把欄位記錄為 `unknown`。`system_server` 因為
+  執行檔與其他 App 共用，必須取得已知 context。
+* 整顆磁碟與 GPT 寫入由裝置比對阻擋，但未解析廠商特定的 UFS boot LUN
+  ioctl 內容。Boot control HAL 的槽位切換由 `misc` bootloader-control 寫入
+  檢查處理。
+* 任何 Root 行程都能透過宿主的 KPM 介面卸載或控制本模組。本模組是針對
+  腳本的安全網，不是防禦完全惡意的 Root／核心攻擊者。
+* 原規格書沒有貼上裝置實際的 `ls -l /dev/block/by-name/` 輸出。內建清單
+  是規格書明確列出的分區。若裝置還有其他高風險分區，請把精確名稱加入
+  `g_part_defs[]` 後重新建置。
+
+## 安全提醒
+
+修改底層分區可能讓裝置永久變磚。請保留可驗證的備份，不要在尚未測試救援
+路徑的裝置上載入 `enforce` 組建。裝置特定分區的增補與測試請由原規格書
+提供者負責。
+
+## 授權
+
+GPL-2.0-only。請見 [LICENSE](LICENSE)。
