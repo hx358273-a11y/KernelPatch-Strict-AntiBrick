@@ -103,6 +103,10 @@ BTF KPM 辅助函数与 `hook_wrap` API 时才能加载。
   gatekeeper／keystore daemon，但仅限字符设备。
 * `ksud` 与管理器内嵌的 `libksud.so`（位于精确的 `/com.sukisu.nova-.../`
   或 `/com.sukisu.nova.pr-.../` 套件目录），仅限 boot-patch 流程。
+* 原生基带／保存 daemon：`ccci_mdinit`、`rmt_storage`、`tftp_server`、
+  `pd-mapper`、`nvram_daemon`、`gsm0710muxd`，仅在真实运行档精确为
+  `/vendor/bin/<name>` 或 `/system/bin/<name>`、comm 同名且非 sh／toybox
+  等解释器时放行；仅允许写入 `nvram`、`nvdata`、`para`、`misc`。
 * Shell 与脚本解释器（`sh`、`ash`、`bash`、`mksh`、`toybox`、
   `busybox`、`python` ...）永不列入白名单。第三方 Root App 与终端机也不
   列入。

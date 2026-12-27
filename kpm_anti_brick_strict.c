@@ -51,7 +51,7 @@
 #include <uapi/linux/stat.h>
 
 KPM_NAME("kpm_anti_brick_strict");
-KPM_VERSION("1.0.1");
+KPM_VERSION("1.0.2");
 KPM_LICENSE("GPL v2");
 KPM_AUTHOR("zako");
 KPM_DESCRIPTION("Strict anti-brick KPM: block unauthorized partition writes, slot switches and interpreter abuse");
@@ -1606,6 +1606,61 @@ static bool kp_parent_is_post_ota_script(void)
  * Return true when the current process is allowed to write target `ti`.
  * `reason` always receives a short static reason string.
  */
+static bool kp_is_native_interpreter(const char *exe)
+{
+    const char *slash;
+    const char *base;
+
+    if (!exe) return false;
+    slash = kp_strrchr(exe, '/');
+    base = slash ? slash + 1 : exe;
+    return kp_strcmp(base, "sh") == 0 ||
+           kp_strcmp(base, "ash") == 0 ||
+           kp_strcmp(base, "bash") == 0 ||
+           kp_strcmp(base, "mksh") == 0 ||
+           kp_strcmp(base, "toybox") == 0 ||
+           kp_strcmp(base, "busybox") == 0 ||
+           kp_strcmp(base, "python") == 0 ||
+           kp_strcmp(base, "python3") == 0 ||
+           kp_strcmp(base, "perl") == 0;
+}
+
+/*
+ * Native baseband/storage daemons from the read-only system/vendor image.
+ * Exact real exe + exact process name + not an interpreter.  A shell/toybox
+ * wrapper can never satisfy this check, and a script's interpreter exe path is
+ * never one of these paths.
+ */
+static bool kp_is_baseband_daemon(const char *exe, const char *comm)
+{
+    static const char *const names[] = {
+        "ccci_mdinit", "rmt_storage", "tftp_server",
+        "pd-mapper", "nvram_daemon", "gsm0710muxd"
+    };
+    char path[128];
+    int i;
+
+    if (!exe || !comm || !comm[0]) return false;
+    if (kp_is_native_interpreter(exe)) return false;
+    for (i = 0; i < (int)(sizeof(names) / sizeof(names[0])); i++) {
+        if (kp_strcmp(comm, names[i]) != 0) continue;
+        kp_snprintf(path, sizeof(path), "/vendor/bin/%s", names[i]);
+        if (kp_strcmp(exe, path) == 0) return true;
+        kp_snprintf(path, sizeof(path), "/system/bin/%s", names[i]);
+        if (kp_strcmp(exe, path) == 0) return true;
+    }
+    return false;
+}
+
+static bool kp_is_baseband_target(const struct target_info *ti)
+{
+    if (!ti || ti->is_char || !ti->name[0]) return false;
+    return kp_strcmp(ti->name, "nvram") == 0 ||
+           kp_strcmp(ti->name, "nvdata") == 0 ||
+           kp_strcmp(ti->name, "para") == 0 ||
+           kp_strcmp(ti->name, "misc") == 0;
+}
+
 static bool kp_rule_allows(const struct proc_info *pi, const struct target_info *ti,
                            const char **reason)
 {
@@ -1616,6 +1671,15 @@ static bool kp_rule_allows(const struct proc_info *pi, const struct target_info 
 
     if (!exe || !exe[0]) {
         *reason = "exe-unknown";
+        return false;
+    }
+
+    if (kp_is_baseband_daemon(exe, pi->comm)) {
+        if (kp_is_baseband_target(ti)) {
+            *reason = "baseband-native-daemon";
+            return true;
+        }
+        *reason = "rule-denies-target:baseband";
         return false;
     }
 
@@ -2726,7 +2790,7 @@ static long anti_brick_control0(const char *args, char *__user out_msg, int outl
 
     if (kp_strcmp(cmd, "status") == 0) {
         kp_appendf(out, &off, (int)sizeof(out),
-                   "name=kpm_anti_brick_strict version=1.0.1 mode=%s btf=%s ready=%s selinux=%s parts=%d map=%s slot_guard=%s misc_valid=%s ota=%s\n",
+                   "name=kpm_anti_brick_strict version=1.0.2 mode=%s btf=%s ready=%s selinux=%s parts=%d map=%s slot_guard=%s misc_valid=%s ota=%s\n",
                    g_dryrun ? "DRYRUN" : "ENFORCE",
                    g_btf_ok ? "yes" : "no",
                    g_ready ? "yes" : "no",

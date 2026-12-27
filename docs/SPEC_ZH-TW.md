@@ -250,6 +250,7 @@ table，改用 `hook_wrap()` 直接掛鉤 `do_filp_open`、`vfs_ioctl`／
 使用 exe + uid + SELinux context 比對
   ├─ init：允許全部
   ├─ ueventd：不允許寫分區（但允許 mknod）
+  ├─ 原生基帶／儲存 daemon（ccci_mdinit、rmt_storage、tftp_server、pd-mapper、nvram_daemon、gsm0710muxd）：exe 精確為 /vendor/bin/<name> 或 /system/bin/<name>、comm 同名、非直譯器；僅允許 nvram、nvdata、para、misc
   ├─ vold：CAT_MISC | CAT_METADATA
   ├─ update_engine：CAT_BOOT | CAT_MISC | CAT_METADATA | CAT_SUPER；
   │                  OTA 視窗內另允許 CAT_FW | CAT_DISK
@@ -551,6 +552,7 @@ help[160]）：`enforce`、`observe`、`logs`、`status`。SukiSU 介面會把�
 | 規格項目 | 主要函式／資料 |
 |---|---|
 | 嚴格白名單與執行鏈隔離 | `kp_rule_allows()`、`kp_is_*()`、`kp_ctx_*()`、`kp_ancestor_is_manager()` |
+| 原生基帶／儲存 daemon | `kp_is_baseband_daemon()`、`kp_is_baseband_target()`、`kp_is_native_interpreter()` |
 | 管理器 App／system_server 的 app_process 路徑 | `kp_is_app_process_exe()`、`kp_ctx_system_server()`、`kp_ancestor_is_manager()`、`kp_parent_is_zygote()` |
 | ksud 本體與管理器 `libksud.so` | `kp_is_ksud_path()`、`kp_path_has_manager_pkg()` |
 | Shell／直譯器封殺 | `kp_rule_allows()` 無 shell 規則、`kp_get_current_exe()` 取真實路徑 |
@@ -692,6 +694,10 @@ help[160]）：`enforce`、`observe`、`logs`、`status`。SukiSU 介面會把�
 
 ## 13. 版本與變更
 
+* 1.0.2：新增原生基帶／儲存 daemon 白名單（`ccci_mdinit`、`rmt_storage`、
+  `tftp_server`、`pd-mapper`、`nvram_daemon`、`gsm0710muxd`），以完整 exe
+  路徑＋comm＋非直譯器雙重驗證，僅允許寫入 `nvram`、`nvdata`、`para`、
+  `misc`；作者 zako。
 * 1.0.1：改用 `hook_wrap()` 掛鉤核心內層 C 函數（`do_filp_open`、
   `vfs_ioctl`/`ksys_ioctl`、`kernel_restart`、`vfs_write`、`do_mknodat`），
   移除所有 syscall table／`*_hook_syscalln`／`kpm_transit*` 路徑，避免

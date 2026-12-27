@@ -114,6 +114,11 @@ The whitelist uses the executable's real path, UID and SELinux context:
 * `ksud` and the manager's embedded `libksud.so` (under the exact
   `/com.sukisu.nova-.../` or `/com.sukisu.nova.pr-.../` package directory),
   for the boot-patch flow only.
+* Native baseband/storage daemons: `ccci_mdinit`, `rmt_storage`,
+  `tftp_server`, `pd-mapper`, `nvram_daemon`, `gsm0710muxd` only when the real
+  executable is exactly `/vendor/bin/<name>` or `/system/bin/<name>`, the
+  process name matches, and it is not a shell/interpreter.  They may write only
+  `nvram`, `nvdata`, `para` and `misc`.
 * Shells and script interpreters (`sh`, `ash`, `bash`, `mksh`, `toybox`,
   `busybox`, `python`, ...) are never whitelisted.  Direct third-party root
   apps and terminals are not whitelisted.
