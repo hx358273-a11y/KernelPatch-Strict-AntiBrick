@@ -59,16 +59,16 @@
 
 * 常駐 daemon：`/data/adb/ksud`（`defs.rs::DAEMON_PATH`）。
 * 符號連結：`/data/adb/ksu/bin/ksud`（`DAEMON_LINK_PATH`）。
-* 管理器實際用來執行 CLI 的檔案：
-  `applicationInfo.nativeLibraryDir/libksud.so`。管理器原始碼中的
-  `getKsuDaemonPath()` 直接回傳這個路徑，而不是 `/data/adb/ksud`。
-* 因此 `kp_is_ksud_path()` 同時接受：
+* 管理器原始碼用 `applicationInfo.nativeLibraryDir/libksud.so`；實際
+  建置可能把這個 native helper 隨機改名（例如 `libzjdnywqki.so`）。因此
+  `kp_is_ksud_path()` 同時接受：
   * `/data/adb/ksud`
   * `/data/adb/ksu/bin/ksud`
   * `/system/bin/ksud`
-  * `/data/app/` 開頭、以 `/libksud.so` 結尾，且路徑位於精確的
-    `/com.sukisu.nova-.../` 或 `/com.sukisu.nova.pr-.../` 套件目錄
-    （`kp_path_has_manager_pkg()`）。若管理器被重新打包成其他套件名稱，
+  * `/data/app/` 開頭、位於精確的 `/com.sukisu.nova-.../lib/` 或
+    `/com.sukisu.nova.pr-.../lib/` 套件目錄下的任何 `.so`
+    （`kp_path_has_manager_pkg()`）；仍要求 UID 0、`ksu` context、boot
+    目標、boot 子命令與 manager 祖先鏈。若管理器被重新打包成其他套件名稱，
     請改用 `/data/adb/ksud` 或先 `arm boot`。
 
 ### 1.2 boot-patch 的實際寫入方式
@@ -78,8 +78,8 @@
 * 由 `ksud` 自己開啟選定的 `/dev/block/by-name/boot*`、
   `init_boot*` 或 `vendor_boot*`，直接 `O_RDWR` 寫入；
 * **沒有**呼叫 `magiskboot`，也**沒有**另外啟動 `dd`；
-* 管理器透過 Root Shell 執行 `libksud.so boot-patch ...` 或
-  `libksud.so boot-kernel flash-current ...`。
+* 管理器透過 Root Shell 執行原生 helper（通常是 `libksud.so`，部分建置會
+  改名）的 `boot-patch ...` 或 `boot-kernel flash-current ...`。
 
 所以原規格書中「ksud 呼叫內建 magiskboot 或 dd（toybox）寫入分區」的描述
 與目前版本不符。本模組因此不需要放行 `dd` 或任何 Shell；只需要辨識 ksud
@@ -267,7 +267,7 @@ table，改用 `hook_wrap()` 直接掛鉤 `do_filp_open`、`vfs_ioctl`／
   ├─ keymaster/keymint/gatekeeper/fingerprint/DRM HAL：CAT_CHAR
   ├─ TEE／QSEECom daemon（qseecomd、teed、smcinvoke）：CAT_CHAR
   ├─ gatekeeperd／keystore／keystore2：CAT_CHAR
-  ├─ ksud / libksud.so：僅 boot-patch 例外（見第 5 節）
+  ├─ ksud / manager native helper .so：僅 boot-patch 例外（見第 5 節）
   └─ 其他：拒絕
         ↓
 結果
@@ -521,7 +521,9 @@ ENFORCE 只放行 `init`、`vold`、`update_engine`、`recovery`、`system_serve
 尚未在裝置確認。
 
 父行程鏈：`/proc/<pid>/status` 的 open／read／parse errno 會以
-`proc ... failed` 記錄，目前行程另外重試 `/proc/thread-self/status`。
+`proc ... failed` 記錄，目前行程另外重試 `/proc/thread-self/status`；最後
+一次錯誤顯示於 `status` 的 `procerr=...`。1.0.4 使用宿主 `kernel_read`
+kfunc fallback，避免 raw `kernel_read` 符號不存在時所有 `/proc` 讀取都失敗。
 
 ---
 
@@ -568,7 +570,7 @@ ENFORCE 只放行 `init`、`vold`、`update_engine`、`recovery`、`system_serve
 | 嚴格白名單與執行鏈隔離 | `kp_rule_allows()`、`kp_is_*()`、`kp_ctx_*()`、`kp_ancestor_is_manager()` |
 | 原生基帶／儲存 daemon | `kp_is_baseband_daemon()`、`kp_is_baseband_target()`、`kp_is_native_interpreter()` |
 | 管理器 App／system_server 的 app_process 路徑 | `kp_is_app_process_exe()`、`kp_ctx_system_server()`、`kp_ancestor_is_manager()`、`kp_parent_is_zygote()` |
-| ksud 本體與管理器 `libksud.so` | `kp_is_ksud_path()`、`kp_path_has_manager_pkg()` |
+| ksud 本體與管理器原生 helper `.so` | `kp_is_ksud_path()`、`kp_path_has_manager_pkg()` |
 | Shell／直譯器封殺 | `kp_rule_allows()` 無 shell 規則、`kp_get_current_exe()` 取真實路徑 |
 | 第三方 Root App 封殺 | 不在白名單、UID／context 檢查 |
 | boot-patch 一次性例外 | `kp_boot_subcommand()`、`kp_ksud_boot_target()`、`kp_ancestor_is_manager()`、`kp_manager_pkg_name()`、`kp_boot_arm_active()` |
@@ -707,6 +709,10 @@ ENFORCE 只放行 `init`、`vold`、`update_engine`、`recovery`、`system_serve
 
 ## 13. 版本與變更
 
+* 1.0.4：改用宿主 `kernel_read` kfunc fallback（修正 `p_kernel_read` 為 NULL
+  造成父行程鏈、cmdline／祖先鏈、misc slot guard 全部失效）；status 增加
+  持久化的 `procerr=`；管理器原生 helper `.so` 被改名時仍可識別，維持 UID 0／
+  context／boot 目標／subcommand／manager 祖先鏈檢查；作者 zako。
 * 1.0.3：預設模式改回 DRYRUN；控制指令金鑰驗證；SG_IO／MMC 直通檢查；
   misc 寫入改為任何與 [2048,2080) 重疊的範圍；logs 合併重複 ALLOW 並保留
   BLOCK／DRYRUN；父行程鏈錯誤碼日誌與 thread-self fallback；作者 zako。

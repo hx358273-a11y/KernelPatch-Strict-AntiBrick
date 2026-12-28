@@ -111,9 +111,11 @@ The whitelist uses the executable's real path, UID and SELinux context:
 * Crypto HALs needed by `/dev/qseecom` and `/dev/smcinvoke`.
 * Trusted vendor TEE/QSEECom daemons (`qseecomd`, `teed`, `smcinvoke`) and
   gatekeeper/keystore daemons, only for the character devices.
-* `ksud` and the manager's embedded `libksud.so` (under the exact
-  `/com.sukisu.nova-.../` or `/com.sukisu.nova.pr-.../` package directory),
-  for the boot-patch flow only.
+* `ksud` and the manager's embedded native helper `.so` (the manager may
+  rename `libksud.so`; any `.so` under the exact `/com.sukisu.nova-.../` or
+  `/com.sukisu.nova.pr-.../` package `lib/` directory), for the boot-patch flow
+  only. UID 0, `ksu` context, boot target, boot subcommand and manager ancestry
+  are still required.
 * Native baseband/storage daemons: `ccci_mdinit`, `rmt_storage`,
   `tftp_server`, `pd-mapper`, `nvram_daemon`, `gsm0710muxd` only when the real
   executable is exactly `/vendor/bin/<name>` or `/system/bin/<name>`, the
@@ -136,7 +138,8 @@ The current SukiSU Nova source was inspected before designing this exception.
 In that version:
 
 * The manager starts the root command through its root shell and executes its
-  bundled `libksud.so` (or `/data/adb/ksud`).
+  bundled native helper (normally `libksud.so`, but renamed in some builds) or
+  `/data/adb/ksud`.
 * `ksud boot-patch` writes the selected `boot` / `init_boot` / `vendor_boot`
   partition **directly** from ksud.  It does not call `magiskboot` and does not
   spawn `dd`.  The older `magiskboot` + `dd` description in the original
@@ -147,9 +150,9 @@ In that version:
 The module therefore allows only:
 
 * a process whose real executable is `/data/adb/ksud`,
-  `/data/adb/ksu/bin/ksud`, `/system/bin/ksud`, or the manager's
-  `/data/app/.../libksud.so` under the exact
-  `/com.sukisu.nova-.../` or `/com.sukisu.nova.pr-.../` package directory;
+  `/data/adb/ksu/bin/ksud`, `/system/bin/ksud`, or any native helper `.so` under
+  the exact `/com.sukisu.nova-.../lib/` or `/com.sukisu.nova.pr-.../lib/`
+  directory;
 * UID 0;
 * target base name exactly `boot`, `init_boot` or `vendor_boot`;
 * argv[1] exactly `boot-patch`, `boot-restore`, `boot-kernel` or `uninstall`;
@@ -271,7 +274,7 @@ ksud kpm run kpm_anti_brick_strict "boot on 300 key=<secret>"
 ksud kpm run kpm_anti_brick_strict "boot off"
 ```
 
-## Control key and v1.0.3 behavior
+## Control key and v1.0.4 behavior
 
 Protected commands are `observe`, `mode dryrun`, `reload`, and `arm`/`ota`/`boot`
 on. Set the key at load with `--args "key=<secret>"`. Add a `key=<secret>` token
@@ -344,7 +347,7 @@ reason=... target=... dev=MAJOR:MINOR path=... uid=... pid=... ppid=...
 comm=... exe=... chain=... selinux=...
 ```
 
-Unavailable fields are written as `unknown`. The parent-chain reader logs proc open/read/parse errno values (`proc ... failed`) and retries the current task through `/proc/thread-self`; the actual device failure still needs that dmesg line to confirm.
+Unavailable fields are written as `unknown`. The parent-chain reader logs proc open/read/parse errno values (`proc ... failed`), retries the current task through `/proc/thread-self`, and stores the last failure in `status` as `procerr=<what> err=<errno>`. v1.0.4 also uses the host KernelPatch `kernel_read` kfunc fallback because the raw symbol can be unavailable; this restores `/proc` reads, cmdline/ancestor checks and the misc slot guard.
 
 ## Build
 

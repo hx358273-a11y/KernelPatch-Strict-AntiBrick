@@ -101,8 +101,10 @@ BTF KPM 輔助函式與 `hook_wrap` API 時才能載入。
 * 需要 `/dev/qseecom`、`/dev/smcinvoke` 的加密 HAL。
 * 受信任的廠商 TEE／QSEECom daemon（`qseecomd`、`teed`、`smcinvoke`）與
   gatekeeper／keystore daemon，但僅限字元裝置。
-* `ksud` 與管理器內嵌的 `libksud.so`（位於精確的 `/com.sukisu.nova-.../`
-  或 `/com.sukisu.nova.pr-.../` 套件目錄），僅限 boot-patch 流程。
+* `ksud` 與管理器內嵌的原生 helper `.so`（管理器可能把 `libksud.so` 改名；
+  只要是精確的 `/com.sukisu.nova-.../` 或 `/com.sukisu.nova.pr-.../` 套件
+  `lib/` 目錄下的 `.so` 即可），僅限 boot-patch 流程；仍要求 UID 0、
+  `ksu` context、boot 目標、boot 子命令與 manager 祖先鏈。
 * 原生基帶／儲存 daemon：`ccci_mdinit`、`rmt_storage`、`tftp_server`、
   `pd-mapper`、`nvram_daemon`、`gsm0710muxd`，僅在真實執行檔精確為
   `/vendor/bin/<name>` 或 `/system/bin/<name>`、comm 同名且非 sh／toybox
@@ -121,7 +123,8 @@ BTF KPM 輔助函式與 `hook_wrap` API 時才能載入。
 
 設計例外前已先查證 SukiSU Nova 原始碼。目前版本的行為是：
 
-* 管理器透過 Root Shell 執行內嵌的 `libksud.so`（或 `/data/adb/ksud`）。
+* 管理器透過 Root Shell 執行內嵌原生 helper（通常是 `libksud.so`，部分建置會改名）
+  或 `/data/adb/ksud`。
 * `ksud boot-patch` 由 ksud **直接**寫入所選的 `boot`／`init_boot`／
   `vendor_boot` 分區，沒有呼叫 `magiskboot`，也沒有另開 `dd`。原規格書中
   「呼叫 magiskboot 或 dd」的描述與目前實作不符。
@@ -131,8 +134,8 @@ BTF KPM 輔助函式與 `hook_wrap` API 時才能載入。
 因此模組只允許：
 
 * 真實執行檔為 `/data/adb/ksud`、`/data/adb/ksu/bin/ksud`、
-  `/system/bin/ksud`，或 `/data/app/.../libksud.so` 且位於精確的
-  `/com.sukisu.nova-.../` 或 `/com.sukisu.nova.pr-.../` 套件目錄；
+  `/system/bin/ksud`，或精確的 `/com.sukisu.nova-.../lib/` 或
+  `/com.sukisu.nova.pr-.../lib/` 目錄下的任何原生 helper `.so`；
 * UID 0；
 * 目標基底名稱精確為 `boot`、`init_boot`、`vendor_boot`；
 * argv[1] 精確為 `boot-patch`、`boot-restore`、`boot-kernel` 或
@@ -245,7 +248,7 @@ ksud kpm run kpm_anti_brick_strict "boot on 300 key=<secret>"
 ksud kpm run kpm_anti_brick_strict "boot off"
 ```
 
-## 控制金鑰與 v1.0.3 行為
+## 控制金鑰與 v1.0.4 行為
 
 受保護的指令為 `observe`、`mode dryrun`、`reload`，以及 `arm`／`ota`／`boot`
 的開啟指令。載入時以 `--args "key=<secret>"` 設定；控制指令加入
@@ -309,7 +312,7 @@ reason=... target=... dev=MAJOR:MINOR path=... uid=... pid=... ppid=...
 comm=... exe=... chain=... selinux=...
 ```
 
-取不到的欄位會寫成 `unknown`。父行程鏈讀取失敗時會記錄 proc open/read/parse errno（`proc ... failed`），並以 `/proc/thread-self` 重試目前行程；實際裝置上的失敗原因仍需看該 dmesg 行確認。
+取不到的欄位會寫成 `unknown`。父行程鏈讀取失敗時會記錄 proc open/read/parse errno（`proc ... failed`），並以 `/proc/thread-self` 重試目前行程；最後一次錯誤也會顯示在 `status` 的 `procerr=<what> err=<errno>`。v1.0.4 另外改用宿主 KernelPatch 的 `kernel_read` kfunc fallback，因為原始符號可能不存在；這會恢復 `/proc` 讀取、cmdline／祖先鏈檢查與 misc slot guard。
 
 ## 建置
 

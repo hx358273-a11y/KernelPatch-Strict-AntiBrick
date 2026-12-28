@@ -51,7 +51,7 @@
 #include <uapi/linux/stat.h>
 
 KPM_NAME("kpm_anti_brick_strict");
-KPM_VERSION("1.0.3");
+KPM_VERSION("1.0.4");
 KPM_LICENSE("GPL v2");
 KPM_AUTHOR("zako");
 KPM_DESCRIPTION("Strict anti-brick KPM: block unauthorized partition writes, slot switches and interpreter abuse");
@@ -206,6 +206,8 @@ static struct kp_log_ring_entry g_log_ring[KP_LOG_RING];
 static unsigned int g_log_ring_count;
 static int g_log_ring_lock;
 static int g_proc_err_count;
+static const char *g_proc_err_what;
+static long g_proc_err_code;
 static bool g_key_set;
 static u64 g_key_hash;
 
@@ -546,6 +548,17 @@ static void kp_get_current_exe(char *out, size_t n)
     }
 }
 
+static bool kp_kernel_read_available(void)
+{
+    return p_kernel_read != NULL || kfunc(kernel_read) != NULL;
+}
+
+static long kp_kernel_read(struct file *f, void *buf, size_t n, loff_t *pos)
+{
+    if (p_kernel_read) return p_kernel_read(f, buf, n, pos);
+    return kernel_read(f, buf, n, pos);
+}
+
 static void kp_get_current_scontext(char *out, size_t n)
 {
     struct file *f;
@@ -555,10 +568,10 @@ static void kp_get_current_scontext(char *out, size_t n)
     if (!out || n == 0) return;
     out[0] = 0;
 
-    if (p_filp_open && p_fput && p_kernel_read) {
+    if (p_filp_open && p_fput && kp_kernel_read_available()) {
         f = p_filp_open("/proc/thread-self/attr/current", O_RDONLY | O_CLOEXEC, 0);
         if (!kp_is_err(f)) {
-            r = p_kernel_read(f, out, n - 1, &pos);
+            r = kp_kernel_read(f, out, n - 1, &pos);
             p_fput(f);
             if (r > 0) {
                 out[r] = 0;
@@ -603,10 +616,12 @@ struct status_info {
 
 static void kp_proc_error(const char *what, const char *path, long err)
 {
+    g_proc_err_what = what ? what : "?";
+    g_proc_err_code = err;
     if (g_proc_err_count >= 8) return;
     g_proc_err_count++;
     pr_warn(KPM_TAG " proc %s failed: path=%s err=%ld\n",
-            what ? what : "?", path ? path : "?", err);
+            g_proc_err_what, path ? path : "?", err);
 }
 
 static long kp_read_one_path(const char *path, char *buf, size_t n)
@@ -616,7 +631,7 @@ static long kp_read_one_path(const char *path, char *buf, size_t n)
     long r;
 
     if (!path || !buf || n < 2) return 0;
-    if (!p_filp_open || !p_fput || !p_kernel_read) {
+    if (!p_filp_open || !p_fput || !kp_kernel_read_available()) {
         kp_proc_error("fn-null", path, 0);
         return 0;
     }
@@ -625,7 +640,7 @@ static long kp_read_one_path(const char *path, char *buf, size_t n)
         kp_proc_error("open", path, (long)f);
         return 0;
     }
-    r = p_kernel_read(f, buf, n - 1, &pos);
+    r = kp_kernel_read(f, buf, n - 1, &pos);
     p_fput(f);
     if (r <= 0) {
         kp_proc_error("read", path, r);
@@ -1480,8 +1495,8 @@ static bool kp_is_ksud_path(const char *exe)
     if (kp_strcmp(exe, "/data/adb/ksud") == 0) return true;
     if (kp_strcmp(exe, "/data/adb/ksu/bin/ksud") == 0) return true;
     if (kp_strcmp(exe, "/system/bin/ksud") == 0) return true;
-    if (kp_starts_with(exe, "/data/app/") && kp_ends_with(exe, "/libksud.so") &&
-        kp_path_has_manager_pkg(exe))
+    if (kp_starts_with(exe, "/data/app/") && kp_path_has_manager_pkg(exe) &&
+        kp_contains(exe, "/lib/") && kp_ends_with(exe, ".so"))
         return true;
     return false;
 }
@@ -2612,13 +2627,13 @@ static bool kp_read_misc_ctrl(void)
     int i;
 
     g_misc_valid = false;
-    if (!p_filp_open || !p_fput || !p_kernel_read) return false;
+    if (!p_filp_open || !p_fput || !kp_kernel_read_available()) return false;
 
     for (i = 0; i < (int)(sizeof(paths) / sizeof(paths[0])); i++) {
         f = p_filp_open(paths[i], O_RDONLY | O_CLOEXEC, 0);
         if (kp_is_err(f)) continue;
         pos = KP_MISC_CTRL_OFFSET;
-        r = p_kernel_read(f, g_misc_ctrl, KP_MISC_CTRL_SIZE, &pos);
+        r = kp_kernel_read(f, g_misc_ctrl, KP_MISC_CTRL_SIZE, &pos);
         p_fput(f);
         if (r == (long)KP_MISC_CTRL_SIZE &&
             kp_get_u32(g_misc_ctrl + 4) == KP_BOOT_CTRL_MAGIC &&
@@ -3019,7 +3034,7 @@ static long anti_brick_control0(const char *args, char *__user out_msg, int outl
 
     if (kp_strcmp(cmd, "status") == 0) {
         kp_appendf(out, &off, (int)sizeof(out),
-                   "name=kpm_anti_brick_strict version=1.0.3 mode=%s btf=%s ready=%s selinux=%s parts=%d map=%s slot_guard=%s misc_valid=%s ota=%s key=%s\n",
+                   "name=kpm_anti_brick_strict version=1.0.4 mode=%s btf=%s ready=%s selinux=%s parts=%d map=%s slot_guard=%s misc_valid=%s ota=%s key=%s\n",
                    g_dryrun ? "DRYRUN" : "ENFORCE",
                    g_btf_ok ? "yes" : "no",
                    g_ready ? "yes" : "no",
@@ -3032,6 +3047,9 @@ static long anti_brick_control0(const char *args, char *__user out_msg, int outl
                    g_key_set ? "set" : "none");
         kp_appendf(out, &off, (int)sizeof(out), "boot_arm=%s\n",
                    kp_boot_arm_active() ? "armed" : "off");
+        kp_appendf(out, &off, (int)sizeof(out), "procerr=%s err=%ld\n",
+                   g_proc_err_what ? g_proc_err_what : "none",
+                   g_proc_err_code);
         kp_control_reply(out_msg, outlen, out);
         return 0;
     }
@@ -3078,7 +3096,7 @@ static long anti_brick_control0(const char *args, char *__user out_msg, int outl
         }
         kp_build_part_map();
         kp_read_misc_ctrl();
-        g_slot_guard_supported = (p_fget && p_kernel_read && p_filp_open && p_fput &&
+        g_slot_guard_supported = (p_fget && kp_kernel_read_available() && p_filp_open && p_fput &&
                                   p_copy_from_user && g_off_file_f_pos >= 0 &&
                                   g_off_file_f_inode >= 0 && g_off_inode_i_mode >= 0 &&
                                   g_off_inode_i_rdev >= 0 && g_misc_dev_known);
@@ -3313,7 +3331,7 @@ static long anti_brick_init(const char *args, const char *event, void *__user re
     kp_build_part_map();
     kp_read_misc_ctrl();
 
-    g_slot_guard_supported = (p_fget && p_kernel_read && p_filp_open && p_fput &&
+    g_slot_guard_supported = (p_fget && kp_kernel_read_available() && p_filp_open && p_fput &&
                               p_copy_from_user && g_off_file_f_pos >= 0 &&
                               g_off_file_f_inode >= 0 && g_off_inode_i_mode >= 0 &&
                               g_off_inode_i_rdev >= 0 && g_misc_dev_known);
