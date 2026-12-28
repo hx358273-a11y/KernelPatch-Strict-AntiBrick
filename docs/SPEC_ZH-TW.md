@@ -520,10 +520,12 @@ ENFORCE 只放行 `init`、`vold`、`update_engine`、`recovery`、`system_serve
 其他先以 DRYRUN 記錄。實際廠商使用者（常見 `storageproxyd`、`mmc`、`smartctl`）
 尚未在裝置確認。
 
-父行程鏈：`/proc/<pid>/status` 的 open／read／parse errno 會以
-`proc ... failed` 記錄，目前行程另外重試 `/proc/thread-self/status`；最後
-一次錯誤顯示於 `status` 的 `procerr=...`。1.0.4 使用宿主 `kernel_read`
-kfunc fallback，避免 raw `kernel_read` 符號不存在時所有 `/proc` 讀取都失敗。
+父行程鏈：1.0.5 主要使用 `task_struct`（BTF `real_parent`、KernelPatch
+pid／comm／cred 偏移）與 `get_task_mm()`／`access_remote_vm()` 讀 cmdline；
+`/proc/<pid>/status` 只保留為 fallback，其 open／read／parse errno 仍以
+`proc ... failed` 記錄，最後一次錯誤顯示於 `status` 的 `procerr=...`。原因是
+`/proc/<pid>/status` 是 `.proc_read` 檔案，`kernel_read` 走 `read_iter` 會回
+`-EINVAL`。
 
 ---
 
@@ -709,6 +711,11 @@ kfunc fallback，避免 raw `kernel_read` 符號不存在時所有 `/proc` 讀�
 
 ## 13. 版本與變更
 
+* 1.0.5：父行程鏈改以 `task_struct`（BTF `real_parent`、KernelPatch pid／comm／cred
+  偏移）建立，cmdline 改用 `get_task_mm()`＋`access_remote_vm()`；避開
+  `/proc/<pid>/status` 為 `.proc_read`、`kernel_read` 回 `-EINVAL` 的問題。
+  `/proc` status 只保留 fallback，`status` 的 `procerr` 仍會保留最後錯誤；
+  作者 zako。
 * 1.0.4：改用宿主 `kernel_read` kfunc fallback（修正 `p_kernel_read` 為 NULL
   造成父行程鏈、cmdline／祖先鏈、misc slot guard 全部失效）；status 增加
   持久化的 `procerr=`；管理器原生 helper `.so` 被改名時仍可識別，維持 UID 0／

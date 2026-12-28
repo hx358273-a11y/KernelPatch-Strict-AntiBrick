@@ -248,7 +248,7 @@ ksud kpm run kpm_anti_brick_strict "boot on 300 key=<secret>"
 ksud kpm run kpm_anti_brick_strict "boot off"
 ```
 
-## 控制金鑰與 v1.0.4 行為
+## 控制金鑰與 v1.0.5 行為
 
 受保護的指令為 `observe`、`mode dryrun`、`reload`，以及 `arm`／`ota`／`boot`
 的開啟指令。載入時以 `--args "key=<secret>"` 設定；控制指令加入
@@ -312,7 +312,7 @@ reason=... target=... dev=MAJOR:MINOR path=... uid=... pid=... ppid=...
 comm=... exe=... chain=... selinux=...
 ```
 
-取不到的欄位會寫成 `unknown`。父行程鏈讀取失敗時會記錄 proc open/read/parse errno（`proc ... failed`），並以 `/proc/thread-self` 重試目前行程；最後一次錯誤也會顯示在 `status` 的 `procerr=<what> err=<errno>`。v1.0.4 另外改用宿主 KernelPatch 的 `kernel_read` kfunc fallback，因為原始符號可能不存在；這會恢復 `/proc` 讀取、cmdline／祖先鏈檢查與 misc slot guard。
+取不到的欄位會寫成 `unknown`。v1.0.5 改用 `task_struct` 建立父行程鏈（BTF `real_parent`、KernelPatch 的 pid／comm／cred 偏移），並用 `access_remote_vm` 讀取 cmdline；`/proc` status 只保留為 fallback，失敗會記錄 `proc ... failed`，最後一次錯誤顯示於 `status` 的 `procerr=<what> err=<errno>`。這避開 `/proc/<pid>/status` 是 `.proc_read` 檔案、`kernel_read` 會回 `EINVAL` 的問題。
 
 ## 建置
 

@@ -274,7 +274,7 @@ ksud kpm run kpm_anti_brick_strict "boot on 300 key=<secret>"
 ksud kpm run kpm_anti_brick_strict "boot off"
 ```
 
-## Control key and v1.0.4 behavior
+## Control key and v1.0.5 behavior
 
 Protected commands are `observe`, `mode dryrun`, `reload`, and `arm`/`ota`/`boot`
 on. Set the key at load with `--args "key=<secret>"`. Add a `key=<secret>` token
@@ -347,7 +347,7 @@ reason=... target=... dev=MAJOR:MINOR path=... uid=... pid=... ppid=...
 comm=... exe=... chain=... selinux=...
 ```
 
-Unavailable fields are written as `unknown`. The parent-chain reader logs proc open/read/parse errno values (`proc ... failed`), retries the current task through `/proc/thread-self`, and stores the last failure in `status` as `procerr=<what> err=<errno>`. v1.0.4 also uses the host KernelPatch `kernel_read` kfunc fallback because the raw symbol can be unavailable; this restores `/proc` reads, cmdline/ancestor checks and the misc slot guard.
+Unavailable fields are written as `unknown`. v1.0.5 builds the parent chain from `task_struct` (BTF `real_parent`, KernelPatch pid/comm/cred offsets) and reads cmdlines through `access_remote_vm`; the `/proc` status read remains only as a fallback and is logged via `proc ... failed` / `status` `procerr=<what> err=<errno>`. This avoids `/proc/<pid>/status` being a `.proc_read` file for which `kernel_read` returns `-EINVAL`.
 
 ## Build
 

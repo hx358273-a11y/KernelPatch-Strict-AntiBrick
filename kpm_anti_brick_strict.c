@@ -39,6 +39,10 @@
 #include <linux/string.h>
 #include <linux/fs.h>
 #include <linux/sched.h>
+#include <linux/sched/mm.h>
+#include <linux/cred.h>
+#include <linux/mm_types.h>
+#include <linux/rcupdate.h>
 #include <linux/uaccess.h>
 #include <linux/kallsyms.h>
 #include <asm/current.h>
@@ -51,7 +55,7 @@
 #include <uapi/linux/stat.h>
 
 KPM_NAME("kpm_anti_brick_strict");
-KPM_VERSION("1.0.4");
+KPM_VERSION("1.0.5");
 KPM_LICENSE("GPL v2");
 KPM_AUTHOR("zako");
 KPM_DESCRIPTION("Strict anti-brick KPM: block unauthorized partition writes, slot switches and interpreter abuse");
@@ -146,6 +150,7 @@ typedef void (*kp_fput_t)(struct file *);
 typedef char *(*kp_d_path_t)(const void *, char *, int);
 typedef struct file *(*kp_fget_t)(int);
 typedef long (*kp_kernel_read_t)(struct file *, void *, size_t, loff_t *);
+typedef int (*kp_access_remote_vm_t)(struct mm_struct *, unsigned long, void *, int, unsigned int);
 typedef unsigned long (*kp_copy_from_user_t)(void *, const void __user *, unsigned long);
 typedef long long (*kp_time_seconds_t)(void);
 typedef int (*kp_getprocattr_t)(struct task_struct *, const char *, const char *, char **);
@@ -160,6 +165,7 @@ static kp_copy_from_user_t  p_copy_from_user;
 static kp_time_seconds_t    p_time_seconds;
 static kp_getprocattr_t     p_getprocattr;
 static kp_kfree_t           p_kfree;
+static kp_access_remote_vm_t p_access_remote_vm;
 
 /* ------------------------------------------------------------------------- */
 /* BTF-derived offsets and module state                                      */
@@ -172,6 +178,7 @@ static long g_off_inode_i_mode = -1;
 static long g_off_inode_i_rdev = -1;
 static long g_off_filename_name = -1;
 static long g_off_open_flags_open_flag = -1;
+static long g_off_task_real_parent = -1;
 
 static bool g_btf_ok;
 static bool g_ready;                 /* full open/ioctl/name resolution path */
@@ -443,6 +450,7 @@ static void kp_init_functions(void)
     p_time_seconds = (kp_time_seconds_t)kp_lookup_symbol("ktime_get_real_seconds");
     p_getprocattr = (kp_getprocattr_t)kp_lookup_symbol("security_getprocattr");
     p_kfree = (kp_kfree_t)kp_lookup_symbol("kfree");
+    p_access_remote_vm = (kp_access_remote_vm_t)kp_lookup_symbol("access_remote_vm");
 
     p_copy_from_user = (kp_copy_from_user_t)kp_lookup_symbol("_copy_from_user");
     if (!p_copy_from_user)
@@ -469,10 +477,12 @@ static void kp_init_offsets(void)
     g_off_inode_i_rdev = kp_btf_member_offset("inode", "i_rdev");
     g_off_filename_name = kp_btf_member_offset("filename", "name");
     g_off_open_flags_open_flag = kp_btf_member_offset("open_flags", "open_flag");
+    g_off_task_real_parent = kp_btf_member_offset("task_struct", "real_parent");
 
     if (g_off_file_f_path < 0 || g_off_file_f_inode < 0 ||
         g_off_inode_i_mode < 0 || g_off_inode_i_rdev < 0 ||
-        g_off_filename_name < 0 || g_off_open_flags_open_flag < 0) {
+        g_off_filename_name < 0 || g_off_open_flags_open_flag < 0 ||
+        g_off_task_real_parent < 0) {
         g_btf_ok = false;
     }
 }
@@ -671,9 +681,46 @@ static long kp_read_pid_file(long pid, const char *name, char *buf, size_t n)
     return 0;
 }
 
+static long kp_read_mm_cmdline(struct mm_struct *mm, char *buf, size_t n)
+{
+    unsigned long start, end, len;
+    int r;
+
+    if (!mm || !buf || n < 2 || !p_access_remote_vm) return 0;
+    start = *(unsigned long *)((char *)mm + mm_struct_offset.arg_start_offset);
+    end = *(unsigned long *)((char *)mm + mm_struct_offset.arg_end_offset);
+    if (!start || end <= start) return 0;
+    len = end - start;
+    if (len > n - 1) len = n - 1;
+    if (len > 0x7fffffffUL) len = 0x7fffffffUL;
+    r = p_access_remote_vm(mm, start, buf, (int)len, 0);
+    if (r <= 0) {
+        buf[0] = 0;
+        return 0;
+    }
+    buf[r] = 0;
+    return r;
+}
+
 static long kp_read_cmdline_pid(long pid, char *buf, size_t n)
 {
-    return kp_read_pid_file(pid, "cmdline", buf, n);
+    struct task_struct *task;
+    struct mm_struct *mm;
+    long r;
+
+    if (!buf || n < 2 || pid <= 0) return 0;
+    rcu_read_lock();
+    task = find_task_by_vpid((pid_t)pid);
+    if (!task) {
+        rcu_read_unlock();
+        return 0;
+    }
+    mm = get_task_mm(task);
+    rcu_read_unlock();
+    if (!mm) return 0;
+    r = kp_read_mm_cmdline(mm, buf, n);
+    mmput(mm);
+    return r;
 }
 
 static bool kp_parse_status(const char *buf, long len, struct status_info *si)
@@ -723,12 +770,40 @@ static bool kp_parse_status(const char *buf, long len, struct status_info *si)
     return si->ppid >= 0;
 }
 
+static bool kp_task_status(struct task_struct *task, struct status_info *si)
+{
+    struct task_struct *parent;
+    const struct cred *cred;
+
+    if (!task || !si) return false;
+    kp_memzero(si, sizeof(*si));
+    si->ppid = -1;
+    si->uid = ~0U;
+    kp_strlcpy(si->name, get_task_comm(task), sizeof(si->name));
+    parent = *(struct task_struct **)((char *)task + g_off_task_real_parent);
+    if (parent)
+        si->ppid = *(int *)((char *)parent + task_struct_offset.pid_offset);
+    cred = *(const struct cred **)((char *)task + task_struct_offset.cred_offset);
+    if (cred)
+        si->uid = *(unsigned int *)((char *)cred + cred_offset.uid_offset);
+    return true;
+}
+
 static bool kp_get_status(long pid, struct status_info *si)
 {
+    struct task_struct *task;
+    bool ok = false;
     char buf[512];
     long r;
 
     if (!si || pid <= 0) return false;
+    if (g_off_task_real_parent >= 0) {
+        rcu_read_lock();
+        task = find_task_by_vpid((pid_t)pid);
+        if (task) ok = kp_task_status(task, si);
+        rcu_read_unlock();
+        if (ok) return true;
+    }
     r = kp_read_pid_file(pid, "status", buf, sizeof(buf));
     if (r <= 0) return false;
     if (!kp_parse_status(buf, r, si)) {
@@ -3034,7 +3109,7 @@ static long anti_brick_control0(const char *args, char *__user out_msg, int outl
 
     if (kp_strcmp(cmd, "status") == 0) {
         kp_appendf(out, &off, (int)sizeof(out),
-                   "name=kpm_anti_brick_strict version=1.0.4 mode=%s btf=%s ready=%s selinux=%s parts=%d map=%s slot_guard=%s misc_valid=%s ota=%s key=%s\n",
+                   "name=kpm_anti_brick_strict version=1.0.5 mode=%s btf=%s ready=%s selinux=%s parts=%d map=%s slot_guard=%s misc_valid=%s ota=%s key=%s\n",
                    g_dryrun ? "DRYRUN" : "ENFORCE",
                    g_btf_ok ? "yes" : "no",
                    g_ready ? "yes" : "no",
@@ -3325,6 +3400,10 @@ static long anti_brick_init(const char *args, const char *event, void *__user re
               g_off_file_f_path >= 0 && g_off_file_f_inode >= 0 &&
               g_off_inode_i_mode >= 0 && g_off_inode_i_rdev >= 0 &&
               g_off_filename_name >= 0 && g_off_open_flags_open_flag >= 0 &&
+              g_off_task_real_parent >= 0 && p_access_remote_vm &&
+              task_struct_offset.mm_offset > 0 && task_struct_offset.cred_offset > 0 &&
+              cred_offset.uid_offset >= 0 && mm_struct_offset.arg_start_offset >= 0 &&
+              mm_struct_offset.arg_end_offset >= 0 &&
               task_struct_offset.pid_offset > 0 &&
               task_struct_offset.comm_offset > 0;
 
