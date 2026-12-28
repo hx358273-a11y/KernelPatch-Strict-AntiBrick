@@ -51,7 +51,7 @@
 #include <uapi/linux/stat.h>
 
 KPM_NAME("kpm_anti_brick_strict");
-KPM_VERSION("1.0.2");
+KPM_VERSION("1.0.3");
 KPM_LICENSE("GPL v2");
 KPM_AUTHOR("zako");
 KPM_DESCRIPTION("Strict anti-brick KPM: block unauthorized partition writes, slot switches and interpreter abuse");
@@ -69,10 +69,10 @@ struct kpm_command_decl {
 _Static_assert(sizeof(struct kpm_command_decl) == 288, "KPM command record size");
 
 static const struct kpm_command_decl __kpm_commands[] __attribute__((used)) __attribute__((section(".kpm.commands"))) __attribute__((aligned(1))) = {
-    { "enforce", "", "Switch to ENFORCE mode (default at load)" },
-    { "observe", "", "Switch to observe/DRYRUN mode (log only)" },
-    { "logs", "", "Show the latest 15 anti-brick log events" },
-    { "status", "", "Show current mode, readiness, partition map and windows" },
+    { "enforce", "", "Switch to ENFORCE mode (no key required)" },
+    { "observe", "", "Switch to observe/DRYRUN mode (requires key=<secret>)" },
+    { "logs", "", "Show the latest 15 anti-brick log events (deduplicated ALLOW)" },
+    { "status", "", "Show current mode, key state, readiness, partition map and windows" },
 };
 
 /* ------------------------------------------------------------------------- */
@@ -130,6 +130,9 @@ enum {
 #define KP_IOCTL_BLKZEROOUT       0x127fU /* _IO(0x12,127) */
 #define KP_IOCTL_BLKPG            0x1269U /* _IO(0x12,105) */
 #define KP_IOCTL_BLKRRPART        0x125fU /* _IO(0x12,95) */
+#define KP_IOCTL_SG_IO            0x2285U /* _IOWR('S', 5, sg_io_hdr) */
+#define KP_IOCTL_MMC_IOC_CMD      0xc048b300U /* _IOWR(179, 0, mmc_ioc_cmd) */
+#define KP_IOCTL_MMC_IOC_MULTI_CMD 0xc008b301U /* _IOWR(179, 1, mmc_ioc_multi_cmd) */
 
 /* ------------------------------------------------------------------------- */
 /* Resolved kernel functions                                                 */
@@ -193,11 +196,18 @@ static unsigned long long g_ota_until;
 static unsigned long long g_boot_arm_until;
 static u64 g_load_nonce;
 
-struct kp_log_ring_entry { char line[KP_LOG_RING_LINE]; };
+struct kp_log_ring_entry {
+    char line[KP_LOG_RING_LINE];
+    char key[96];
+    unsigned int count;
+    bool is_block;
+};
 static struct kp_log_ring_entry g_log_ring[KP_LOG_RING];
-static unsigned int g_log_ring_next;
 static unsigned int g_log_ring_count;
 static int g_log_ring_lock;
+static int g_proc_err_count;
+static bool g_key_set;
+static u64 g_key_hash;
 
 struct part_entry {
     u32  dev;
@@ -591,26 +601,59 @@ struct status_info {
     unsigned int uid;
 };
 
-static long kp_read_pid_file(long pid, const char *name, char *buf, size_t n)
+static void kp_proc_error(const char *what, const char *path, long err)
+{
+    if (g_proc_err_count >= 8) return;
+    g_proc_err_count++;
+    pr_warn(KPM_TAG " proc %s failed: path=%s err=%ld\n",
+            what ? what : "?", path ? path : "?", err);
+}
+
+static long kp_read_one_path(const char *path, char *buf, size_t n)
 {
     struct file *f;
-    char path[96];
     loff_t pos = 0;
     long r;
 
-    if (!p_filp_open || !p_fput || !p_kernel_read || !buf || n < 2 || !name)
+    if (!path || !buf || n < 2) return 0;
+    if (!p_filp_open || !p_fput || !p_kernel_read) {
+        kp_proc_error("fn-null", path, 0);
         return 0;
-    kp_snprintf(path, sizeof(path), "/proc/%ld/%s", pid, name);
+    }
     f = p_filp_open(path, O_RDONLY | O_CLOEXEC, 0);
-    if (kp_is_err(f)) return 0;
+    if (kp_is_err(f)) {
+        kp_proc_error("open", path, (long)f);
+        return 0;
+    }
     r = p_kernel_read(f, buf, n - 1, &pos);
     p_fput(f);
     if (r <= 0) {
+        kp_proc_error("read", path, r);
         buf[0] = 0;
         return 0;
     }
     buf[r] = 0;
     return r;
+}
+
+static long kp_read_pid_file(long pid, const char *name, char *buf, size_t n)
+{
+    char path[96];
+    long r;
+
+    if (!name || !buf || n < 2) return 0;
+    kp_snprintf(path, sizeof(path), "/proc/%ld/%s", pid, name);
+    r = kp_read_one_path(path, buf, n);
+    if (r > 0) return r;
+
+    /* Some vendor domains cannot open /proc/<global-pid>; thread-self is
+     * always this task and avoids the PID-namespace/proc-visibility mismatch. */
+    if (pid == kp_get_current_pid()) {
+        kp_snprintf(path, sizeof(path), "/proc/thread-self/%s", name);
+        r = kp_read_one_path(path, buf, n);
+        if (r > 0) return r;
+    }
+    return 0;
 }
 
 static long kp_read_cmdline_pid(long pid, char *buf, size_t n)
@@ -673,7 +716,11 @@ static bool kp_get_status(long pid, struct status_info *si)
     if (!si || pid <= 0) return false;
     r = kp_read_pid_file(pid, "status", buf, sizeof(buf));
     if (r <= 0) return false;
-    return kp_parse_status(buf, r, si);
+    if (!kp_parse_status(buf, r, si)) {
+        kp_proc_error("parse", "status", r);
+        return false;
+    }
+    return true;
 }
 
 static bool kp_get_ppid(long pid, int *ppid)
@@ -2064,15 +2111,63 @@ static void kp_log_event(const char *action, const char *result, const char *rea
 
     {
         char ringline[KP_LOG_RING_LINE];
+        char key[96];
+        bool is_block = (result[0] == 'B' || result[0] == 'D');
+        bool merged = false;
+        int i;
+        int evict;
+
         kp_snprintf(ringline, sizeof(ringline),
                     "#%llu %s %s t=%.20s c=%.16s r=%.16s",
                     seq, action, result, targetlog, commlog, reason);
+        kp_snprintf(key, sizeof(key), "%s|%s|%s|%s",
+                    action, targetlog, commlog, reason);
         while (__atomic_test_and_set(&g_log_ring_lock, __ATOMIC_ACQUIRE)) { }
-        kp_strlcpy(g_log_ring[g_log_ring_next].line, ringline,
-                   sizeof(g_log_ring[g_log_ring_next].line));
-        g_log_ring_next++;
-        if (g_log_ring_next >= KP_LOG_RING) g_log_ring_next = 0;
-        if (g_log_ring_count < KP_LOG_RING) g_log_ring_count++;
+
+        if (!is_block) {
+            for (i = 0; i < (int)g_log_ring_count; i++) {
+                if (!g_log_ring[i].is_block &&
+                    kp_strcmp(g_log_ring[i].key, key) == 0) {
+                    if (g_log_ring[i].count < 0xffffffffU)
+                        g_log_ring[i].count++;
+                    kp_strlcpy(g_log_ring[i].line, ringline,
+                               sizeof(g_log_ring[i].line));
+                    merged = true;
+                    break;
+                }
+            }
+        }
+
+        if (!merged) {
+            bool drop = false;
+            if (g_log_ring_count >= KP_LOG_RING) {
+                evict = -1;
+                for (i = 0; i < (int)g_log_ring_count; i++) {
+                    if (!g_log_ring[i].is_block) {
+                        evict = i;
+                        break;
+                    }
+                }
+                if (evict < 0) {
+                    /* A new ALLOW must never evict a saved BLOCK/DRYRUN. */
+                    if (!is_block) drop = true;
+                    else evict = 0;
+                }
+                if (!drop) {
+                    for (i = evict; i + 1 < (int)g_log_ring_count; i++)
+                        g_log_ring[i] = g_log_ring[i + 1];
+                    g_log_ring_count--;
+                }
+            }
+            if (!drop) {
+                i = (int)g_log_ring_count;
+                kp_strlcpy(g_log_ring[i].line, ringline, sizeof(g_log_ring[i].line));
+                kp_strlcpy(g_log_ring[i].key, key, sizeof(g_log_ring[i].key));
+                g_log_ring[i].count = 1;
+                g_log_ring[i].is_block = is_block;
+                g_log_ring_count++;
+            }
+        }
         __atomic_clear(&g_log_ring_lock, __ATOMIC_RELEASE);
     }
 
@@ -2317,6 +2412,35 @@ static bool kp_destructive_ioctl(unsigned int cmd)
            cmd == (unsigned int)KP_IOCTL_BLKRRPART;
 }
 
+static bool kp_passthrough_ioctl(unsigned int cmd)
+{
+    return cmd == (unsigned int)KP_IOCTL_SG_IO ||
+           cmd == (unsigned int)KP_IOCTL_MMC_IOC_CMD ||
+           cmd == (unsigned int)KP_IOCTL_MMC_IOC_MULTI_CMD;
+}
+
+/* Current native storage-service allowlist.  Anything else is logged in
+ * DRYRUN and blocked in ENFORCE; use the new passthrough logs to extend it. */
+static bool kp_passthrough_allowed(const struct proc_info *pi)
+{
+    const char *exe;
+    const char *ctx;
+
+    if (!pi) return false;
+    exe = pi->exe;
+    ctx = pi->sctx;
+    if (!exe || !exe[0]) return false;
+    if ((kp_is_path(exe, "/system/bin/init") || kp_is_path(exe, "/init")) &&
+        kp_ctx_init(ctx)) return true;
+    if (kp_is_path(exe, "/system/bin/vold") && kp_ctx_vold(ctx)) return true;
+    if (kp_is_path(exe, "/system/bin/update_engine") &&
+        kp_ctx_update_engine(ctx)) return true;
+    if (kp_is_path(exe, "/system/bin/recovery") && kp_ctx_recovery(ctx)) return true;
+    if (kp_is_app_process_exe(exe) && !kp_ctx_unknown(ctx) &&
+        kp_ctx_system_server(ctx)) return true;
+    return false;
+}
+
 static void kp_handle_ioctl_file(hook_fargs4_t *args, struct file *f, unsigned int cmd)
 {
     u32 dev = 0, mode = 0;
@@ -2325,19 +2449,51 @@ static void kp_handle_ioctl_file(hook_fargs4_t *args, struct file *f, unsigned i
     struct proc_info pi;
     const char *reason = "unknown";
     bool allowed;
+    bool passthrough;
     const char *result;
+    const char *targetname;
 
-    if (!kp_destructive_ioctl(cmd)) return;
+    passthrough = kp_passthrough_ioctl(cmd);
+    if (!passthrough && !kp_destructive_ioctl(cmd)) return;
     if (!g_ready || !f || kp_is_err(f)) return;
 
     if (!kp_file_target(f, &dev, &mode, fdpath, sizeof(fdpath))) return;
     if (!fdpath[0]) kp_strlcpy(fdpath, "unknown", sizeof(fdpath));
     if (!S_ISBLK(mode) && !S_ISCHR(mode)) return;
 
-    if (!kp_classify_target(fdpath, fdpath, NULL,
-                            true, dev, mode, &ti)) {
+    if (passthrough) {
+        targetname = fdpath;
+        if (S_ISBLK(mode) &&
+            kp_classify_target(fdpath, fdpath, NULL, true, dev, mode, &ti)) {
+            targetname = ti.name;
+        } else if (kp_contains(fdpath, "/dev/bsg/")) {
+            targetname = "bsg";
+        } else if (kp_starts_with(fdpath, "/dev/sg")) {
+            targetname = "sg";
+        } else if (S_ISBLK(mode)) {
+            targetname = "block";
+        } else {
+            targetname = "char";
+        }
+
+        kp_get_proc_info(&pi);
+        allowed = kp_passthrough_allowed(&pi);
+        reason = allowed ? "passthrough-allow" : "passthrough-denied";
+        if (allowed) result = "ALLOW";
+        else result = g_dryrun ? "DRYRUN" : "BLOCK";
+
+        kp_log_event("IOCTL", result, reason, targetname, dev, true,
+                     fdpath, &pi);
+
+        if (!allowed && !g_dryrun) {
+            args->ret = (u64)-EPERM;
+            args->skip_origin = 1;
+        }
         return;
     }
+
+    if (!kp_classify_target(fdpath, fdpath, NULL, true, dev, mode, &ti))
+        return;
 
     kp_get_proc_info(&pi);
     allowed = kp_rule_allows(&pi, &ti, &reason);
@@ -2551,95 +2707,98 @@ static bool kp_boot_hal_comm(const char *comm)
     return false;
 }
 
-static bool kp_slot_writer_comm(const char *comm)
-{
-    if (!comm || !comm[0]) return false;
-    if (kp_strncmp(comm, "android.hardware", 15) == 0) return true;
-    if (kp_strcmp(comm, "bootctl") == 0) return true;
-    if (kp_strcmp(comm, "update_engine") == 0) return true;
-    if (kp_strcmp(comm, "vold") == 0) return true;
-    if (kp_strcmp(comm, "init") == 0) return true;
-    if (kp_strcmp(comm, "vendor_init") == 0) return true;
-    if (kp_strcmp(comm, "uncrypt") == 0) return true;
-    if (kp_strcmp(comm, "recovery") == 0) return true;
-    if (kp_strcmp(comm, "system_server") == 0) return true;
-    if (kp_strcmp(comm, "sh") == 0) return true;
-    if (kp_strcmp(comm, "ash") == 0) return true;
-    if (kp_strcmp(comm, "bash") == 0) return true;
-    if (kp_strcmp(comm, "mksh") == 0) return true;
-    if (kp_strcmp(comm, "toybox") == 0) return true;
-    if (kp_strcmp(comm, "busybox") == 0) return true;
-    if (kp_strcmp(comm, "su") == 0) return true;
-    if (kp_strcmp(comm, "ksud") == 0) return true;
-    if (kp_strcmp(comm, "libksud.so") == 0) return true;
-    if (kp_strcmp(comm, "dd") == 0) return true;
-    if (kp_strcmp(comm, "python") == 0) return true;
-    if (kp_strcmp(comm, "python3") == 0) return true;
-    if (kp_strcmp(comm, "perl") == 0) return true;
-    if (kp_strcmp(comm, "magiskboot") == 0) return true;
-    if (kp_strstr(comm, "boot@") != NULL) return true;
-    if (kp_strstr(comm, "boot_control") != NULL) return true;
-    if (kp_strstr(comm, "bootctrl") != NULL) return true;
-    if (kp_strstr(comm, "hal_boot") != NULL) return true;
-    return false;
-}
-
 static void kp_handle_vfs_write(hook_fargs4_t *args, struct file *f,
                                 const void __user *ubuf, u64 count, void *posp)
 {
-    u64 off = 0;
+    u64 off = 0, end;
+    u64 overlap_start, overlap_end, overlap_len;
     u32 dev = 0, mode = 0;
     char fdpath[KP_ABS_PATH_MAX];
     u8 new_ctrl[KP_MISC_CTRL_SIZE];
     struct proc_info pi;
     const char *result;
     const char *reason;
+    const char *comm;
     bool allowed;
     bool ota_ok;
-    const char *comm;
+    bool full_ctrl;
+    int i;
 
     if (!f || kp_is_err(f)) return;
     if (!g_slot_guard_supported || !p_copy_from_user || g_off_file_f_pos < 0)
         return;
-    if (count != KP_MISC_CTRL_SIZE) return;
+    if (!count) return;
 
-    comm = get_task_comm(current);
-    if (!kp_slot_writer_comm(comm)) return;
+    if (posp) off = (u64)*(loff_t *)posp;
+    else off = (u64)(*(loff_t *)((char *)f + g_off_file_f_pos));
 
-    if (posp) {
-        off = (u64)*(loff_t *)posp;
-        if (off != KP_MISC_CTRL_OFFSET) return;
-    }
-
-    if (!g_misc_valid) {
-        /* Only the boot_control HAL may re-initialize an invalid block. */
-        if (!kp_boot_hal_comm(comm)) return;
-    }
+    if (count > ~0ULL - off) end = ~0ULL;
+    else end = off + count;
+    if (off >= (u64)KP_MISC_CTRL_OFFSET + KP_MISC_CTRL_SIZE ||
+        end <= (u64)KP_MISC_CTRL_OFFSET)
+        return;
 
     if (!kp_file_target(f, &dev, &mode, fdpath, sizeof(fdpath))) return;
     if (!S_ISBLK(mode) || !g_misc_dev_known || dev != g_misc_dev) return;
-
-    if (!posp) {
-        off = (u64)(*(loff_t *)((char *)f + g_off_file_f_pos));
-        if (off != KP_MISC_CTRL_OFFSET) return;
-    }
-
     if (!fdpath[0]) kp_strlcpy(fdpath, "misc", sizeof(fdpath));
-    if (p_copy_from_user(new_ctrl, ubuf, KP_MISC_CTRL_SIZE) != 0) return;
 
-    /* Re-initialization of an invalid block: learn the new metadata. */
+    overlap_start = off < (u64)KP_MISC_CTRL_OFFSET ?
+                    (u64)KP_MISC_CTRL_OFFSET : off;
+    overlap_end = end > (u64)KP_MISC_CTRL_OFFSET + KP_MISC_CTRL_SIZE ?
+                  (u64)KP_MISC_CTRL_OFFSET + KP_MISC_CTRL_SIZE : end;
+    if (overlap_end <= overlap_start) return;
+    overlap_len = overlap_end - overlap_start;
+    full_ctrl = off <= (u64)KP_MISC_CTRL_OFFSET &&
+                end >= (u64)KP_MISC_CTRL_OFFSET + KP_MISC_CTRL_SIZE;
+    comm = get_task_comm(current);
+
     if (!g_misc_valid) {
-        if (kp_get_u32(new_ctrl + 4) == KP_BOOT_CTRL_MAGIC &&
-            new_ctrl[8] == KP_BOOT_CTRL_VERSION &&
-            kp_boot_ctrl_crc_ok(new_ctrl)) {
-            kp_commit_misc_ctrl(new_ctrl);
-            g_misc_valid = true;
-            kp_get_proc_info(&pi);
-            kp_log_event("SLOT_META", "ALLOW", "boot-hal-reinit", "misc",
-                         g_misc_dev, true, fdpath, &pi);
+        if (full_ctrl && kp_boot_hal_comm(comm)) {
+            if (p_copy_from_user(new_ctrl,
+                                 (const u8 __user *)ubuf +
+                                     ((u64)KP_MISC_CTRL_OFFSET - off),
+                                 KP_MISC_CTRL_SIZE) != 0)
+                return;
+            if (kp_get_u32(new_ctrl + 4) == KP_BOOT_CTRL_MAGIC &&
+                new_ctrl[8] == KP_BOOT_CTRL_VERSION &&
+                kp_boot_ctrl_crc_ok(new_ctrl)) {
+                kp_commit_misc_ctrl(new_ctrl);
+                g_misc_valid = true;
+                kp_get_proc_info(&pi);
+                kp_log_event("SLOT_META", "ALLOW", "boot-hal-reinit", "misc",
+                             g_misc_dev, true, fdpath, &pi);
+            }
+            return;
+        }
+
+        ota_ok = kp_ota_active();
+        allowed = ota_ok;
+        if (!allowed) allowed = kp_parent_is_ksud_ota();
+        kp_get_proc_info(&pi);
+        if (allowed) {
+            result = "ALLOW";
+            reason = ota_ok ? "slot-meta-ota" : "slot-meta-ksud";
+        } else if (g_dryrun) {
+            result = "DRYRUN";
+            reason = "slot-meta-invalid";
+        } else {
+            result = "BLOCK";
+            reason = "slot-meta-invalid";
+        }
+        kp_log_event("SLOT_META", result, reason, "misc", g_misc_dev, true,
+                     fdpath, &pi);
+        if (!allowed && !g_dryrun) {
+            args->ret = (u64)-EPERM;
+            args->skip_origin = 1;
         }
         return;
     }
+
+    for (i = 0; i < KP_MISC_CTRL_SIZE; i++) new_ctrl[i] = g_misc_ctrl[i];
+    if (p_copy_from_user(new_ctrl + (overlap_start - (u64)KP_MISC_CTRL_OFFSET),
+                         (const u8 __user *)ubuf + (overlap_start - off),
+                         (unsigned long)overlap_len) != 0)
+        return;
 
     if (kp_misc_meta_ok(new_ctrl)) {
         kp_commit_misc_ctrl(new_ctrl);
@@ -2651,11 +2810,7 @@ static void kp_handle_vfs_write(hook_fargs4_t *args, struct file *f,
 
     ota_ok = kp_ota_active();
     allowed = ota_ok;
-    if (!allowed) {
-        /* bootctl under ksud boot-patch -u is already gated at open time. */
-        allowed = kp_parent_is_ksud_ota();
-    }
-
+    if (!allowed) allowed = kp_parent_is_ksud_ota();
     kp_get_proc_info(&pi);
     if (allowed) {
         result = "ALLOW";
@@ -2668,10 +2823,8 @@ static void kp_handle_vfs_write(hook_fargs4_t *args, struct file *f,
         result = "BLOCK";
         reason = "slot-meta-change";
     }
-
     kp_log_event("SLOT_META", result, reason, "misc", g_misc_dev, true,
                  fdpath, &pi);
-
     if (!allowed && !g_dryrun) {
         args->ret = (u64)-EPERM;
         args->skip_origin = 1;
@@ -2708,9 +2861,9 @@ static void kp_control_reply(char *out_msg, int outlen, const char *text)
 
 static const char kp_help_text[] =
     "kpm_anti_brick_strict commands:\n"
-    "  enforce                switch to ENFORCE mode (default at load)\n"
-    "  observe                switch to observe/DRYRUN mode (log only)\n"
-    "  logs                   show the latest 15 anti-brick log events\n"
+    "  enforce                switch to ENFORCE mode (no key required)\n"
+    "  observe                switch to observe/DRYRUN mode (requires key=<secret>)\n"
+    "  logs                   show the latest 15 anti-brick log events (ALLOW merged)\n"
     "  status                 show mode, BTF/offset readiness, partition map count and OTA window\n"
     "  mode enforce           alias of enforce\n"
     "  mode dryrun            alias of observe\n"
@@ -2719,13 +2872,79 @@ static const char kp_help_text[] =
     "  arm boot [seconds]     allow ksud boot-patch/boot-restore without manager ancestor for N seconds (default 300, max 3600)\n"
     "  ota off                clear the OTA window\n"
     "  boot off               clear the boot-patch window\n"
+    "  protected commands require key=<secret>: observe, mode dryrun, reload, arm/ota/boot on\n"
+    "  set the load key with --args 'key=<secret>' (never logged)\n"
     "  help                   this text\n";
+
+static u64 kp_hash_key(const char *key)
+{
+    u64 h = 1469598103934665603ULL;
+
+    while (key && *key) {
+        h ^= (u64)(unsigned char)*key++;
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+static bool kp_key_ok(const char *key)
+{
+    if (!g_key_set || !key || !key[0]) return false;
+    return kp_hash_key(key) == g_key_hash;
+}
+
+/* Remove a single key=<secret> token from args.  The plaintext is copied into
+ * the caller's key buffer and the clean argument string never contains it. */
+static bool kp_extract_key_token(const char *args, char *clean, size_t clean_len,
+                                 char *key, size_t key_len, bool *key_found)
+{
+    const char *p = args ? args : "";
+    int co = 0;
+    bool found = false;
+
+    if (!clean || clean_len < 1 || !key || key_len < 1 || !key_found) return false;
+    clean[0] = 0;
+    key[0] = 0;
+    *key_found = false;
+
+    while (*p) {
+        const char *start;
+        size_t len, i;
+
+        while (*p == ' ' || *p == '\t') p++;
+        if (!*p) break;
+        start = p;
+        while (*p && *p != ' ' && *p != '\t') p++;
+        len = (size_t)(p - start);
+
+        if (len >= 4 && start[0] == 'k' && start[1] == 'e' &&
+            start[2] == 'y' && start[3] == '=') {
+            size_t vlen = len - 4;
+            if (found || vlen == 0 || vlen >= key_len) return false;
+            for (i = 0; i < vlen; i++) key[i] = start[4 + i];
+            key[vlen] = 0;
+            found = true;
+            continue;
+        }
+
+        if (co + (int)len + 2 > (int)clean_len) return false;
+        for (i = 0; i < len; i++) clean[co++] = start[i];
+        clean[co++] = ' ';
+    }
+    clean[co] = 0;
+    *key_found = found;
+    return true;
+}
 
 static long anti_brick_control0(const char *args, char *__user out_msg, int outlen)
 {
     char cmd[64];
     char arg1[64];
     char arg2[64];
+    char clean_args[512];
+    char key[128];
+    bool key_found = false;
+    bool key_ok = false;
     const char *p;
     char out[KP_CMD_MAX];
     int off = 0;
@@ -2733,7 +2952,14 @@ static long anti_brick_control0(const char *args, char *__user out_msg, int outl
     kp_memzero(cmd, sizeof(cmd));
     kp_memzero(arg1, sizeof(arg1));
     kp_memzero(arg2, sizeof(arg2));
-    p = args ? args : "";
+    if (!kp_extract_key_token(args, clean_args, sizeof(clean_args),
+                              key, sizeof(key), &key_found)) {
+        kp_control_reply(out_msg, outlen, "refused: malformed key arguments\n");
+        return 0;
+    }
+    key_ok = g_key_set && key_found && kp_key_ok(key);
+    kp_memzero(key, sizeof(key));
+    p = clean_args;
 
     /* Very small tokenizer; the control surface has no quoting requirements. */
     while (*p == ' ' || *p == '\t') p++;
@@ -2772,16 +2998,19 @@ static long anti_brick_control0(const char *args, char *__user out_msg, int outl
 
     if (kp_strcmp(cmd, "logs") == 0) {
         unsigned int count;
-        unsigned int start;
         unsigned int i;
 
         while (__atomic_test_and_set(&g_log_ring_lock, __ATOMIC_ACQUIRE)) { }
         count = g_log_ring_count;
-        start = (g_log_ring_next + KP_LOG_RING - count) % KP_LOG_RING;
         kp_appendf(out, &off, (int)sizeof(out), "recent %u events:\n", count);
         for (i = 0; i < count; i++) {
-            unsigned int idx = (start + i) % KP_LOG_RING;
-            kp_appendf(out, &off, (int)sizeof(out), "%s\n", g_log_ring[idx].line);
+            if (g_log_ring[i].count > 1) {
+                kp_appendf(out, &off, (int)sizeof(out), "x%u %s\n",
+                           g_log_ring[i].count, g_log_ring[i].line);
+            } else {
+                kp_appendf(out, &off, (int)sizeof(out), "%s\n",
+                           g_log_ring[i].line);
+            }
         }
         __atomic_clear(&g_log_ring_lock, __ATOMIC_RELEASE);
         kp_control_reply(out_msg, outlen, out);
@@ -2790,7 +3019,7 @@ static long anti_brick_control0(const char *args, char *__user out_msg, int outl
 
     if (kp_strcmp(cmd, "status") == 0) {
         kp_appendf(out, &off, (int)sizeof(out),
-                   "name=kpm_anti_brick_strict version=1.0.2 mode=%s btf=%s ready=%s selinux=%s parts=%d map=%s slot_guard=%s misc_valid=%s ota=%s\n",
+                   "name=kpm_anti_brick_strict version=1.0.3 mode=%s btf=%s ready=%s selinux=%s parts=%d map=%s slot_guard=%s misc_valid=%s ota=%s key=%s\n",
                    g_dryrun ? "DRYRUN" : "ENFORCE",
                    g_btf_ok ? "yes" : "no",
                    g_ready ? "yes" : "no",
@@ -2799,7 +3028,8 @@ static long anti_brick_control0(const char *args, char *__user out_msg, int outl
                    g_map_ready ? "ready" : "empty",
                    g_slot_guard_supported ? (g_misc_valid ? "ready" : "invalid") : "unsupported",
                    g_misc_valid ? "yes" : "no",
-                   kp_ota_active() ? "armed" : "off");
+                   kp_ota_active() ? "armed" : "off",
+                   g_key_set ? "set" : "none");
         kp_appendf(out, &off, (int)sizeof(out), "boot_arm=%s\n",
                    kp_boot_arm_active() ? "armed" : "off");
         kp_control_reply(out_msg, outlen, out);
@@ -2819,6 +3049,15 @@ static long anti_brick_control0(const char *args, char *__user out_msg, int outl
             return 0;
         }
         if (kp_strcmp(arg1, "dryrun") == 0) {
+            if (!g_key_set) {
+                kp_control_reply(out_msg, outlen,
+                                 "refused: no load key configured (use --args 'key=<secret>')\n");
+                return 0;
+            }
+            if (!key_ok) {
+                kp_control_reply(out_msg, outlen, "refused: bad or missing key\n");
+                return 0;
+            }
             g_dryrun = true;
             kp_control_reply(out_msg, outlen, "mode=DRYRUN\n");
             return 0;
@@ -2828,6 +3067,15 @@ static long anti_brick_control0(const char *args, char *__user out_msg, int outl
     }
 
     if (kp_strcmp(cmd, "reload") == 0) {
+        if (!g_key_set) {
+            kp_control_reply(out_msg, outlen,
+                             "refused: no load key configured (use --args 'key=<secret>')\n");
+            return 0;
+        }
+        if (!key_ok) {
+            kp_control_reply(out_msg, outlen, "refused: bad or missing key\n");
+            return 0;
+        }
         kp_build_part_map();
         kp_read_misc_ctrl();
         g_slot_guard_supported = (p_fget && p_kernel_read && p_filp_open && p_fput &&
@@ -2881,7 +3129,17 @@ static long anti_brick_control0(const char *args, char *__user out_msg, int outl
             return 0;
         }
         if (kp_strcmp(sub, "on") == 0) {
-            int sec = kp_parse_int(num);
+            int sec;
+            if (!g_key_set) {
+                kp_control_reply(out_msg, outlen,
+                                 "refused: no load key configured (use --args 'key=<secret>')\n");
+                return 0;
+            }
+            if (!key_ok) {
+                kp_control_reply(out_msg, outlen, "refused: bad or missing key\n");
+                return 0;
+            }
+            sec = kp_parse_int(num);
             if (sec <= 0) sec = is_ota ? 600 : 300;
             if (sec > (is_ota ? 7200 : 3600)) sec = is_ota ? 7200 : 3600;
             if (p_time_seconds) {
@@ -3009,7 +3267,24 @@ static void kp_remove_hooks(void)
 
 static long anti_brick_init(const char *args, const char *event, void *__user reserved)
 {
-    const char *pargs = args ? args : "";
+    char load_args[512];
+    char load_key[128];
+    bool load_key_found = false;
+    const char *pargs;
+
+    if (!kp_extract_key_token(args, load_args, sizeof(load_args),
+                              load_key, sizeof(load_key), &load_key_found)) {
+        load_args[0] = 0;
+        load_key[0] = 0;
+        load_key_found = false;
+        pr_warn(KPM_TAG " malformed load args; key not configured\n");
+    }
+    if (load_key_found) {
+        g_key_hash = kp_hash_key(load_key);
+        g_key_set = true;
+    }
+    kp_memzero(load_key, sizeof(load_key));
+    pargs = load_args;
 
     (void)event;
     (void)reserved;
@@ -3020,10 +3295,10 @@ static long anti_brick_init(const char *args, const char *event, void *__user re
     g_load_nonce = get_random_u64();
     if (!g_load_nonce)
         g_load_nonce = (u64)kp_now_seconds() ^ (u64)(unsigned long)current;
-    g_dryrun = false; /* default boot mode: ENFORCE */
-    if ((kp_args_contains(pargs, "dryrun") || kp_args_contains(pargs, "observe")) &&
-        !kp_args_contains(pargs, "enforce"))
-        g_dryrun = true;
+    g_dryrun = true; /* this version defaults to DRYRUN for device testing */
+    if (kp_args_contains(pargs, "enforce") && !kp_args_contains(pargs, "dryrun") &&
+        !kp_args_contains(pargs, "observe"))
+        g_dryrun = false;
 
     kp_init_functions();
     kp_init_offsets();
@@ -3058,11 +3333,11 @@ static long anti_brick_init(const char *args, const char *event, void *__user re
 
     pr_info(KPM_TAG
             " loaded: mode=%s btf=%d ready=%d selinux=%d parts=%d map=%d "
-            "slot_guard=%d misc_valid=%d load_nonce=%016llx "
+            "slot_guard=%d misc_valid=%d load_nonce=%016llx key=%d "
             "hooks(do_filp_open=%d do_mknodat=%d vfs_ioctl=%d ksys_ioctl=%d kernel_restart=%d vfs_write=%d)\n",
             g_dryrun ? "DRYRUN" : "ENFORCE", g_btf_ok, g_ready, g_selinux_ok,
             g_part_count, g_map_ready, g_slot_guard_supported, g_misc_valid,
-            g_load_nonce, g_hook_open, g_hook_mknodat,
+            g_load_nonce, g_key_set, g_hook_open, g_hook_mknodat,
             (g_hook_ioctl && g_ioctl_hook_func == g_fn_vfs_ioctl),
             (g_hook_ioctl && g_ioctl_hook_func == g_fn_ksys_ioctl),
             g_hook_reboot, g_hook_write);

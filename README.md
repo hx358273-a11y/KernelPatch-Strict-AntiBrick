@@ -12,7 +12,7 @@ that expose the KernelPatch KPM API, including the BTF KPM helpers.
 * KPM name: `kpm_anti_brick_strict`
 * Artifact: `kpm_anti_brick_strict.kpm`
 * Target: ARM64, Linux 5.10 / 5.15 / 6.1 / 6.6 GKI
-* Default mode: **ENFORCE** (block by default; use `observe` / `--args "dryrun"` for log-only)
+* Default mode: **DRYRUN** (log only; use `--args "enforce"` or `enforce` to start blocking)
 * Author: zako
 * License: GPL-2.0-only
 
@@ -89,7 +89,7 @@ opened inode.  Substring matching is not used, so `sda` never matches
    hooking `kernel_restart`; any dangerous command string is blocked for every
    caller, including `init`.
 5. **A/B slot metadata** in the `misc` bootloader control block is inspected
-   by hooking `vfs_write` (covering `write`/`pwrite64`).  A change of slot
+   by hooking `vfs_write` (covering `write`/`pwrite64`; `writev`/`pwritev`/`splice` are not covered).  Any write range overlapping `[2048,2080)` is checked, regardless of length.  A change of slot
    priority, or a change to a non-active slot, is blocked unless an OTA window
    is armed.  A normal `mark-boot-successful` update of the active slot is
    allowed when it comes from `post_ota.sh` or an armed OTA window.
@@ -119,6 +119,10 @@ The whitelist uses the executable's real path, UID and SELinux context:
   executable is exactly `/vendor/bin/<name>` or `/system/bin/<name>`, the
   process name matches, and it is not a shell/interpreter.  They may write only
   `nvram`, `nvdata`, `para` and `misc`.
+* SG_IO/MMC passthrough: currently only `init`, `vold`, `update_engine`,
+  `recovery` and `system_server` are allowed; other processes are logged in
+  DRYRUN and blocked in ENFORCE. `/dev/sg*`, `/dev/bsg/*` and read-only
+  whole-disk opens are included.
 * Shells and script interpreters (`sh`, `ash`, `bash`, `mksh`, `toybox`,
   `busybox`, `python`, ...) are never whitelisted.  Direct third-party root
   apps and terminals are not whitelisted.
@@ -220,19 +224,23 @@ also want `customize.sh` operations covered.
 1. Download `kpm_anti_brick_strict.kpm` from the Actions artifact or Release.
 2. Copy it to `/data/adb/kpm/` and install it with an explicit mode:
 
-The module now defaults to ENFORCE. Install with:
+The module defaults to DRYRUN for this version. Install with:
 
 ```sh
 ksud kpm install /data/adb/kpm/kpm_anti_brick_strict.kpm \
   --stage post-fs-data --load
 ```
 
-To start in observe/DRYRUN mode, use:
+To start in ENFORCE mode, use:
 
 ```sh
 ksud kpm install /data/adb/kpm/kpm_anti_brick_strict.kpm \
-  --stage post-fs-data --args "dryrun" --load
+  --stage post-fs-data --args "enforce" --load
 ```
+
+To configure a load/control key, add `key=<secret>` to `--args`, for example
+`--args "key=<secret>"` or `--args "key=<secret> enforce"`. Include the same
+`key=<secret>` token in protected control commands.
 
 The module's load argument can be changed later with:
 
@@ -241,29 +249,67 @@ ksud kpm set kpm_anti_brick_strict --args "enforce"
 ksud kpm reload kpm_anti_brick_strict
 ```
 
+`--args` replaces the entire argument string; include `key=<secret>` there if
+protected commands are needed.
+
 ## Runtime commands
 
 ```sh
 ksud kpm run kpm_anti_brick_strict "help"
 ksud kpm run kpm_anti_brick_strict "status"
 ksud kpm run kpm_anti_brick_strict "enforce"
-ksud kpm run kpm_anti_brick_strict "observe"
+ksud kpm run kpm_anti_brick_strict "observe key=<secret>"
 ksud kpm run kpm_anti_brick_strict "logs"
 ksud kpm run kpm_anti_brick_strict "mode enforce"
-ksud kpm run kpm_anti_brick_strict "mode dryrun"
-ksud kpm run kpm_anti_brick_strict "reload"
-ksud kpm run kpm_anti_brick_strict "arm ota 600"
+ksud kpm run kpm_anti_brick_strict "mode dryrun key=<secret>"
+ksud kpm run kpm_anti_brick_strict "reload key=<secret>"
+ksud kpm run kpm_anti_brick_strict "arm ota 600 key=<secret>"
+ksud kpm run kpm_anti_brick_strict "ota on 600 key=<secret>"
 ksud kpm run kpm_anti_brick_strict "ota off"
-ksud kpm run kpm_anti_brick_strict "arm boot 300"
+ksud kpm run kpm_anti_brick_strict "arm boot 300 key=<secret>"
+ksud kpm run kpm_anti_brick_strict "boot on 300 key=<secret>"
 ksud kpm run kpm_anti_brick_strict "boot off"
 ```
+
+## Control key and v1.0.3 behavior
+
+Protected commands are `observe`, `mode dryrun`, `reload`, and `arm`/`ota`/`boot`
+on. Set the key at load with `--args "key=<secret>"`. Add a `key=<secret>` token
+to a protected command, for example
+`ksud kpm run kpm_anti_brick_strict "observe key=<secret>"` and
+`ksud kpm run kpm_anti_brick_strict "arm ota 600 key=<secret>"`. The token is
+removed before command parsing, never logged, and the module keeps only an
+FNV-1a 64-bit hash in kernel memory. `enforce`, `mode enforce`, `logs`, `status`,
+and the `ota off`/`boot off` commands do not require it.
+
+**Root boundary:** this is not a secret from another root process. SukiSU
+persists the KPM load args on disk, other root processes can read manager files
+and command lines, and a root process with KPM can inspect kernel memory. The key
+only prevents ordinary `ksud kpm run`/UI calls that do not know it. A root-proof
+secret is not possible in this host architecture without a hardware-backed
+secret.
+
+## SG_IO/MMC passthrough (DRYRUN first)
+
+`SG_IO` (`0x2285`), `MMC_IOC_CMD` (`0xc048b300`) and `MMC_IOC_MULTI_CMD`
+(`0xc008b301`) are checked on protected/whole-disk block devices, `/dev/sg*`,
+and `/dev/bsg/*`, including read-only whole-disk opens. The current ENFORCE
+allowlist is `init`, `vold`, `update_engine`, `recovery` and `system_server`;
+everything else is `DRYRUN` in this version and can be blocked later. Use the
+`action=IOCTL reason=passthrough-denied` logs to find vendor services (commonly
+`storageproxyd`, `mmc`/mmc-utils or `smartctl`); they are not in the allowlist
+until confirmed.
 
 ## SukiSU UI commands
 
 The module declares `enforce`, `observe`, `logs` and `status` in the
 `.kpm.commands` ELF section, so SukiSU shows them as buttons. `mode enforce`
-and `mode dryrun` remain accepted aliases. `logs` returns the latest 15
-compact anti-brick events in the Output dialog.
+and `mode dryrun` remain accepted aliases. The `observe` button sends no key and
+is therefore refused; use the raw argument editor or `ksud` with `key=<secret>`.
+`enforce`, `logs` and `status` need no key. `logs` returns the latest 15 compact
+anti-brick events in the Output dialog; repeated ALLOW entries are merged into
+`xN` counts, while BLOCK/DRYRUN entries are retained and are not evicted by
+ALLOW floods.
 
 `mode enforce` is refused while BTF/offset readiness is incomplete.
 
@@ -298,7 +344,7 @@ reason=... target=... dev=MAJOR:MINOR path=... uid=... pid=... ppid=...
 comm=... exe=... chain=... selinux=...
 ```
 
-Unavailable fields are written as `unknown`.
+Unavailable fields are written as `unknown`. The parent-chain reader logs proc open/read/parse errno values (`proc ... failed`) and retries the current task through `/proc/thread-self`; the actual device failure still needs that dmesg line to confirm.
 
 ## Build
 
@@ -321,14 +367,15 @@ builds against both the SukiSU KernelPatch patch and upstream KernelPatch.
 ## Verify before trusting
 
 1. Back up `boot`, `init_boot`, `vbmeta`, `modemst1`, `modemst2`, `persist`.
-2. Load in observe mode with `--args "dryrun"`, check `status`, and confirm the expected hooks in the
+2. Load in the default DRYRUN mode, check `status`, and confirm the expected hooks in the
    `loaded:` line are 1 (the ioctl pair may show either `vfs_ioctl` or
    `ksys_ioctl`), with no `Unexpected kernel BRK exception` in dmesg.
-3. Try harmless protected writes (for example, open `boot` read-only must not
-   block; opening it `O_RDWR` from a root shell should be logged as DRYRUN).
+3. Do not write any protected partition. Only perform a read-safe check (for
+   example, open `boot` read-only must not block; an `O_RDWR` open without a
+   write may be logged as DRYRUN).
 4. Switch to `enforce` only after the map and readiness report is healthy.
-5. Test `arm boot` with the manager's direct-install flow and test an OTA with
-   an armed `ota` window.
+5. Do not perform an actual OTA, boot patch or slot switch during this test;
+   observe the normal boot/service ALLOW logs instead.
 
 ## Known limitations
 
@@ -336,7 +383,7 @@ See [docs/SPEC_ZH-TW.md](docs/SPEC_ZH-TW.md) for the full list.  Important
 items:
 
 * Hooks are at inner VFS functions, not syscall entry points: compat-specific
-  paths may bypass; `open_by_handle_at`, `writev`/`pwritev`, mmap, and
+  paths may bypass; `open_by_handle_at`, `writev`/`pwritev`/`splice`/`sendfile`/`copy_file_range`, mmap, and
   mount/filesystem-level writes are not covered.  Some io_uring opcode paths
   may also bypass the inner hooks.
 * The module uses `hook_wrap`.  If the host lacks the BTF or `hook_wrap`
@@ -364,7 +411,7 @@ items:
 
 ## Safety
 
-Editing low-level partitions can permanently brick a device.  Keep verified backups.  The default is now ENFORCE: for the first boot, load with `--args "dryrun"` (observe), verify the map and hook flags, and only then rely on enforcement; never enforce on a device whose recovery path has not been tested.  zako is responsible for device-specific partition additions
+Editing low-level partitions can permanently brick a device.  Keep verified backups.  The default is now DRYRUN for this version: it only logs. After verifying the map and hook flags, switch to ENFORCE with `--args "enforce"` or the `enforce` command; never enforce on a device whose recovery path has not been tested.  zako is responsible for device-specific partition additions
 and testing.
 
 ## License

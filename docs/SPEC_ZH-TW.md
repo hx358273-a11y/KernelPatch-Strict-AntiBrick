@@ -20,9 +20,9 @@
 
 ## 0. 重要前提
 
-1. 本模組預設為 **ENFORCE**。若要只記錄，請以 `--args "dryrun"`（或
-   `--args "observe"`）載入，或執行 `observe`／`mode dryrun`。BTF／offset
-   尚未就緒時，`enforce` 會被拒絕並強制維持 DRYRUN。
+1. 本模組預設為 **DRYRUN**。若要實際攔截，請以 `--args "enforce"` 載入，
+   或執行 `enforce`／`mode enforce`。BTF／offset 尚未就緒時，`enforce` 會被
+   拒絕並強制維持 DRYRUN。
 2. 模組需要 KernelPatch 匯出的 BTF KPM API：
    `kp_btf_available()`、`kp_btf_member_offset()`。若宿主沒有這兩個符號，
    模組會在 KPM 載入階段因 unknown symbol 而失敗。SukiSU Nova 目前內建的
@@ -143,9 +143,9 @@ table，改用 `hook_wrap()` 直接掛鉤 `do_filp_open`、`vfs_ioctl`／
 | 內層函式 | 回呼函式 | 用途 |
 |---|---|---|
 | `do_filp_open` | `before_do_filp_open()` | 讀取 `struct filename.name` 與 `struct open_flags.open_flag`，涵蓋 `openat`／`openat2` 與核心 `filp_open`；阻擋未授權的受保護分區寫入開啟與 qseecom 存取 |
-| `vfs_ioctl`（找不到時退回 `ksys_ioctl`） | `before_vfs_ioctl()`／`before_ksys_ioctl()` | 阻擋受保護分區上的 `BLKDISCARD`、`BLKSECDISCARD`、`BLKZEROOUT`、`BLKPG`、`BLKRRPART` |
+| `vfs_ioctl`（找不到時退回 `ksys_ioctl`） | `before_vfs_ioctl()`／`before_ksys_ioctl()` | 阻擋受保護分區上的 `BLKDISCARD`、`BLKSECDISCARD`、`BLKZEROOUT`、`BLKPG`、`BLKRRPART`；並檢查 `SG_IO`／`MMC_IOC_CMD`／`MMC_IOC_MULTI_CMD`（DRYRUN 先記錄） |
 | `kernel_restart` | `before_kernel_restart()` | 阻擋帶 `edl`／`emergency`／`sahara`／`9008`／`download` 參數的重啟 |
-| `vfs_write` | `before_vfs_write()` | 檢查 `misc` bootloader_control 的槽位中繼資料寫入（涵蓋 `write`／`pwrite64`） |
+| `vfs_write` | `before_vfs_write()` | 檢查 `misc` bootloader_control 的槽位中繼資料寫入（涵蓋 `write`／`pwrite64`；任何與 [2048,2080) 重疊的寫入，`writev`／`pwritev`／`splice` 未涵蓋） |
 | `do_mknodat` | `before_do_mknodat()` | 非白名單行程不得建立塊裝置；字元裝置僅阻擋指向 `qseecom`／`smcinvoke` 者（符號缺失時安全跳過） |
 
 實作細節：
@@ -504,10 +504,24 @@ path=... uid=... pid=... ppid=... comm=... exe=... chain=... selinux=...
 
 模組在 `.kpm.commands` section 宣告四筆 288-byte 記錄（name[32]、usage[96]、
 help[160]）：`enforce`、`observe`、`logs`、`status`。SukiSU 介面會把它們顯示為
-按鈕；`mode enforce`／`mode dryrun` 仍為別名。`logs` 由記憶體環形緩衝區回傳
-最近 15 筆摘要（`#seq action result t=target c=comm r=reason`），不執行 shell、
-不讀取檔案；完整日誌仍在 dmesg。預設載入模式為 ENFORCE，第一次測試可用
-`--args "dryrun"` 進入 observe。
+按鈕；`mode enforce`／`mode dryrun` 仍為別名。`logs` 由記憶體緩衝區回傳最近 15 筆摘要（`#seq action result t=target c=comm r=reason`），不執行 shell、不讀取檔案；重複的 ALLOW 以 key 合併為 `xN` 計數，BLOCK／DRYRUN 另外保存，不會被 ALLOW 洪水擠出；完整日誌仍在 dmesg。本次版本預設載入模式為 DRYRUN；要切換 ENFORCE 請用
+`--args "enforce"` 或 `enforce` 指令。
+
+控制金鑰：`observe`、`mode dryrun`、`reload`、`arm`／`ota`／`boot` 的開啟
+指令需要 `key=<secret>`；以 `--args "key=<secret>"` 在載入時設定，控制指令
+加入同名 token，例如 `observe key=<secret>`。`enforce`／`mode enforce`／
+`logs`／`status`／`ota off`／`boot off` 不需要。token 在解析前移除、不寫
+日誌，核心只存 FNV-1a 64-bit hash。Root 可讀 SukiSU 保存的參數、行程命令列
+與 KPM 核心記憶體，故此金鑰不是防 Root 邊界；沒有硬體/TEE 支援時做不到。
+
+SG_IO／MMC 直通：`SG_IO`（0x2285）、`MMC_IOC_CMD`、`MMC_IOC_MULTI_CMD` 在受
+保護／整顆磁碟、`/dev/sg*`、`/dev/bsg/*`（含唯讀開啟整顆磁碟）上檢查；目前
+ENFORCE 只放行 `init`、`vold`、`update_engine`、`recovery`、`system_server`，
+其他先以 DRYRUN 記錄。實際廠商使用者（常見 `storageproxyd`、`mmc`、`smartctl`）
+尚未在裝置確認。
+
+父行程鏈：`/proc/<pid>/status` 的 open／read／parse errno 會以
+`proc ... failed` 記錄，目前行程另外重試 `/proc/thread-self/status`。
 
 ---
 
@@ -593,7 +607,7 @@ help[160]）：`enforce`、`observe`、`logs`、`status`。SukiSU 介面會把�
    這條路徑不經過 `do_filp_open`。
 3. **io_uring**：未逐一過濾。部分 opcode 可能經過 `do_filp_open`、
    `vfs_ioctl` 或 `vfs_write`，但不保證全部覆蓋。
-4. **writev／pwritev／pwritev2**：`vfs_write` hook 不涵蓋向量寫入。
+4. **writev／pwritev／pwritev2／splice／sendfile／copy_file_range／io_uring**：`vfs_write` hook 不涵蓋這些寫入路徑。
    `misc` 槽位中繼資料守衛只檢查經過 `vfs_write` 的完整 32-byte 結構；
    其他行程若已持有 `misc` fd，可能用向量寫入。
 5. **繼承 fd**：`vfs_write` 會攔截持有 misc fd 的完整 32-byte 槽位寫入，
@@ -664,36 +678,38 @@ help[160]）：`enforce`、`observe`、`logs`、`status`。SukiSU 介面會把�
 
 ---
 
-## 12. 建議測試流程
+## 12. 建議測試流程（不執行實際覆寫／清除／重啟）
 
 1. 備份 `boot`、`init_boot`、`vbmeta`、`modemst1`、`modemst2`、`persist`。
-2. 以 observe 模式（`--args "dryrun"`）載入，執行 `ksud kpm run kpm_anti_brick_strict "status"`。
+2. 以預設 DRYRUN 載入，執行 `ksud kpm run kpm_anti_brick_strict "status"`。
 3. 確認 `btf=yes`、`ready=yes`、`parts` 大於 0、`misc_valid=yes`，且
    `loaded:` 行的所需 hooks 為 1（ioctl 的 `vfs_ioctl`／`ksys_ioctl` 其中
    一個為 1）；dmesg 沒有 `Unexpected kernel BRK exception`。
-4. 在 Root Shell 嘗試：
-   * `dd if=/dev/zero of=/dev/block/by-name/boot bs=1 count=1`：應出現
-     `result=DRYRUN`／`reason=...`。
-   * `ln -s /dev/block/by-name/boot /data/local/tmp/x` 後寫入：應以
-     `dev` 與 `target=boot*` 記錄。
-   * `reboot edl`：應記錄 `action=REBOOT result=DRYRUN`。
-   * `mknod /data/local/tmp/b b 8 0`：應記錄 `action=MKNOD result=DRYRUN`。
-5. 確認沒有誤擋正常開機（`init`／`vold`／`update_engine` 的允許日誌）。
-6. 切換 `mode enforce`，重複上述測試：open／ioctl／write／mknod 應回傳
-   `EPERM`；`reboot edl` 不會實際重啟（`kernel_restart` 為 void，syscall
-   可能回 0）。
-7. 測試管理器直接安裝：確認 `ksud` 的 boot 寫入為 `ALLOW
-   reason=ksud:boot-patch`；測試 `arm boot 300` 後手動執行也能放行。
-8. 測試 `bootctl mark-boot-successful`：由 `post_ota.sh` 呼叫應允許，其他
-    shell 呼叫應拒絕；測試
-   `bootctl set-active-boot-slot` 在未開 OTA 視窗時應被擋。
-9. 測試 `arm ota` 後 `bootctl set-active-boot-slot` 或 boot HAL 寫入應允許。
-10. 安裝日誌腳本，確認 `antibrick.log` 有本地時間、序列號、輪替正常。
+4. 只做不寫入分區的檢查：
+   * 在 Root Shell 以 `O_RDWR` 開啟 `boot` 但不 write，觀察 open 的
+     `result=DRYRUN`；**不要執行 `dd`、`wipe`、`BLKDISCARD` 或任何實際
+     分區覆寫**。
+   * `mknod /data/local/tmp/b b 8 0`（只建立節點，不寫分區）觀察
+     `action=MKNOD result=DRYRUN`；測試後刪除節點。
+   * **不要執行 `reboot edl`、`bootctl set-active-boot-slot`、OTA 寫入或
+     會觸發當機的指令。**
+5. 確認正常開機沒有誤擋（`init`／`vold`／`update_engine` 的允許日誌）。
+6. 切換 `mode enforce` 後只重複第 4 步的 O_RDWR open（不 write）與 mknod；
+   不要實際寫入分區。
+7. 金鑰測試：`status` 顯示 `key=set`；未帶 key 的 `observe` 應拒絕；帶正確
+   `key=<secret>` 的 `observe` 才切換。全程不要寫入分區。
+8. `logs` 測試：確認重複 ALLOW 以 `xN` 合併，BLOCK／DRYRUN 仍保留。
+9. 安裝日誌腳本，確認 `antibrick.log` 有本地時間、序列號、輪替正常。
+10. 實際 OTA／slot／寫入驗證請在可拋棄裝置與完整備份下另案進行；本流程
+    不包含任何實際覆寫、清除或重啟測試。
 
 ---
 
 ## 13. 版本與變更
 
+* 1.0.3：預設模式改回 DRYRUN；控制指令金鑰驗證；SG_IO／MMC 直通檢查；
+  misc 寫入改為任何與 [2048,2080) 重疊的範圍；logs 合併重複 ALLOW 並保留
+  BLOCK／DRYRUN；父行程鏈錯誤碼日誌與 thread-self fallback；作者 zako。
 * 1.0.2：新增原生基帶／儲存 daemon 白名單（`ccci_mdinit`、`rmt_storage`、
   `tftp_server`、`pd-mapper`、`nvram_daemon`、`gsm0710muxd`），以完整 exe
   路徑＋comm＋非直譯器雙重驗證，僅允許寫入 `nvram`、`nvdata`、`para`、

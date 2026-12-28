@@ -12,7 +12,7 @@ KernelPatch／Magisk 类 KPM 宿主设计。
 * 模块名称：`kpm_anti_brick_strict`
 * 产物：`kpm_anti_brick_strict.kpm`
 * 目标：ARM64、Linux 5.10／5.15／6.1／6.6 GKI
-* 缺省模式：**ENFORCE**（缺省拦截；`observe`／`--args "dryrun"` 可切回只记录）
+* 缺省模式：**DRYRUN**（只记录；`--args "enforce"` 或 `enforce` 才开始拦截）
 * 作者：zako
 * 授权：GPL-2.0-only
 
@@ -80,7 +80,7 @@ BTF KPM 辅助函数与 `hook_wrap` API 时才能加载。
    也不得创建指向 `qseecom`／`smcinvoke` 的字符设备；其他字符设备允许。
 4. **异常重开机**：以 `kernel_restart` hook 检查，任何带 edl／emergency／
    download 等危险参数的重启，对**所有调用者**（包含 `init`）一律阻挡。
-5. **A/B 槽位中继数据**：以 `vfs_write` hook（涵盖 `write`／`pwrite64`）
+5. **A/B 槽位中继数据**：以 `vfs_write` hook（涵盖 `write`／`pwrite64`；`writev`／`pwritev`／`splice` 未涵盖；写入范围与 [2048,2080) 重叠即检查）
    检查 `misc` 中的 bootloader control block。槽位优先权变更、或非目前槽位
    被修改，除非已打开 OTA 窗口，否则阻挡；来自 `post_ota.sh` 或 OTA 窗口的
    正常 `mark-boot-successful` 更新目前槽位成功旗标则允许。
@@ -107,6 +107,9 @@ BTF KPM 辅助函数与 `hook_wrap` API 时才能加载。
   `pd-mapper`、`nvram_daemon`、`gsm0710muxd`，仅在真实运行档精确为
   `/vendor/bin/<name>` 或 `/system/bin/<name>`、comm 同名且非 sh／toybox
   等解释器时放行；仅允许写入 `nvram`、`nvdata`、`para`、`misc`。
+* SG_IO／MMC 直通：目前仅允许 `init`、`vold`、`update_engine`、`recovery`、
+  `system_server`；其他行程在 DRYRUN 只记录，ENFORCE 才拦截。`/dev/sg*`、
+  `/dev/bsg/*` 与唯读打开整颗磁盘都包含在内。
 * Shell 与脚本解释器（`sh`、`ash`、`bash`、`mksh`、`toybox`、
   `busybox`、`python` ...）永不列入白名单。第三方 Root App 与终端机也不
   列入。
@@ -196,19 +199,23 @@ SukiSU 目前 `on_post_fs_data()` 的顺序是：先运行一般
 1. 从 Actions Artifact 或 Release 下载 `kpm_anti_brick_strict.kpm`。
 2. 拷贝到 `/data/adb/kpm/`，并以明确模式安装：
 
-模块现在缺省为 ENFORCE。安装：
+本次版本缺省为 DRYRUN。安装：
 
 ```sh
 ksud kpm install /data/adb/kpm/kpm_anti_brick_strict.kpm \
   --stage post-fs-data --load
 ```
 
-若要以 observe／DRYRUN 模式启动：
+若要直接以 ENFORCE 模式启动：
 
 ```sh
 ksud kpm install /data/adb/kpm/kpm_anti_brick_strict.kpm \
-  --stage post-fs-data --args "dryrun" --load
+  --stage post-fs-data --args "enforce" --load
 ```
+
+若要设置加载／控制密钥，请在 `--args` 加入 `key=<secret>`，例如
+`--args "key=<secret>"` 或 `--args "key=<secret> enforce"`；受保护的控制
+指令也要带相同的 `key=<secret>`。
 
 之后可用下列指令修改加载参数：
 
@@ -217,28 +224,59 @@ ksud kpm set kpm_anti_brick_strict --args "enforce"
 ksud kpm reload kpm_anti_brick_strict
 ```
 
+`--args` 会替换整串参数；若要使用受保护指令，请把 `key=<secret>` 也写进去。
+
 ## 运行期指令
 
 ```sh
 ksud kpm run kpm_anti_brick_strict "help"
 ksud kpm run kpm_anti_brick_strict "status"
 ksud kpm run kpm_anti_brick_strict "enforce"
-ksud kpm run kpm_anti_brick_strict "observe"
+ksud kpm run kpm_anti_brick_strict "observe key=<secret>"
 ksud kpm run kpm_anti_brick_strict "logs"
 ksud kpm run kpm_anti_brick_strict "mode enforce"
-ksud kpm run kpm_anti_brick_strict "mode dryrun"
-ksud kpm run kpm_anti_brick_strict "reload"
-ksud kpm run kpm_anti_brick_strict "arm ota 600"
+ksud kpm run kpm_anti_brick_strict "mode dryrun key=<secret>"
+ksud kpm run kpm_anti_brick_strict "reload key=<secret>"
+ksud kpm run kpm_anti_brick_strict "arm ota 600 key=<secret>"
+ksud kpm run kpm_anti_brick_strict "ota on 600 key=<secret>"
 ksud kpm run kpm_anti_brick_strict "ota off"
-ksud kpm run kpm_anti_brick_strict "arm boot 300"
+ksud kpm run kpm_anti_brick_strict "arm boot 300 key=<secret>"
+ksud kpm run kpm_anti_brick_strict "boot on 300 key=<secret>"
 ksud kpm run kpm_anti_brick_strict "boot off"
 ```
+
+## 控制密钥与 v1.0.3 行为
+
+受保护的指令为 `observe`、`mode dryrun`、`reload`，以及 `arm`／`ota`／`boot`
+的打开指令。加载时以 `--args "key=<secret>"` 设置；控制指令加入
+`key=<secret>`，例如
+`ksud kpm run kpm_anti_brick_strict "observe key=<secret>"`。这个 token 会在
+解析指令前移除、绝不写入日志，模块只在内核内存保留 FNV-1a 64-bit hash。
+`enforce`、`mode enforce`、`logs`、`status`、`ota off`／`boot off` 不需要密钥。
+
+**Root 边界：** 这不是对其他 Root 行程的秘密。SukiSU 会把 KPM 加载参数写在
+磁盘上，其他 Root 行程可读管理器文件与行程命令行，Root 也可通过 KPM 读取
+内核内存。这个密钥只能挡住不知道它的一般 `ksud kpm run`／UI 调用；没有
+硬件/TEE 支持，无法在这个宿主架构做出「Root 也读不到」的密钥。
+
+## SG_IO/MMC 直通（先 DRYRUN）
+
+`SG_IO`（`0x2285`）、`MMC_IOC_CMD`（`0xc048b300`）与
+`MMC_IOC_MULTI_CMD`（`0xc008b301`）会在受保护／整颗磁盘、`/dev/sg*`、
+`/dev/bsg/*`（包含唯读打开整颗磁盘）上检查。目前 ENFORCE 白名单为
+`init`、`vold`、`update_engine`、`recovery`、`system_server`；其他行程在本次
+版本只会得到 DRYRUN，之后才可改为拦截。请用
+`action=IOCTL reason=passthrough-denied` 日志找出厂商服务（常见如
+`storageproxyd`、`mmc`/mmc-utils、`smartctl`）；未确认前不列入白名单。
 
 ## SukiSU UI 指令
 
 模块在 `.kpm.commands` ELF section 声明 `enforce`、`observe`、`logs`、`status`，
-SukiSU 接口会显示为按钮；`mode enforce`／`mode dryrun` 仍可使用。`logs` 会在
-Output 弹窗回传最近 15 笔精简拦截／观察事件。
+SukiSU 接口会显示为按钮；`mode enforce`／`mode dryrun` 仍可使用。`observe`
+按钮不会带密钥，会被拒绝；请用原始参数编辑器或 `ksud` 加上
+`key=<secret>`。`enforce`、`logs`、`status` 不需要密钥。`logs` 会在 Output
+弹窗回传最近 15 笔精简事件；重复的 ALLOW 会合并为 `xN` 计数，BLOCK／DRYRUN
+另外保存，不会被 ALLOW 洪水挤出。
 
 BTF／offset 尚未就绪时，`mode enforce` 会被拒绝。
 
@@ -271,7 +309,7 @@ reason=... target=... dev=MAJOR:MINOR path=... uid=... pid=... ppid=...
 comm=... exe=... chain=... selinux=...
 ```
 
-取不到的字段会写成 `unknown`。
+取不到的字段会写成 `unknown`。父行程链读取失败时会记录 proc open/read/parse errno（`proc ... failed`），并以 `/proc/thread-self` 重试目前行程；实际设备上的失败原因仍需看该 dmesg 行确认。
 
 ## 建置
 
@@ -294,11 +332,11 @@ KernelPatch patch 与上游 KernelPatch 建置。
 ## 信任前请先验证
 
 1. 备份 `boot`、`init_boot`、`vbmeta`、`modemst1`、`modemst2`、`persist`。
-2. 以 observe 模式（`--args "dryrun"`）加载，检查 `status`，并确认 load 行的所需 hooks 为 1
+2. 以缺省 DRYRUN 加载，检查 `status`，并确认 load 行的所需 hooks 为 1
    （ioctl 的 `vfs_ioctl`／`ksys_ioctl` 其中一个为 1），dmesg 没有
    `Unexpected kernel BRK exception`。
-3. 尝试无害的受保护写入（例如唯读打开 `boot` 不应被挡；从 Root Shell 以
-   `O_RDWR` 打开应被记录为 DRYRUN）。
+3. 不要写入任何受保护分区；只做读取安全的检查（例如唯读打开 `boot` 不应被
+   挡；以 `O_RDWR` 打开但不写入，可被记录为 DRYRUN）。
 4. 确认 partition map 与 readiness 都正常后，再切换为 `enforce`。
 5. 用 `arm boot` 测试管理器的直接安装流程，并在打开 `ota` 窗口后测试 OTA。
 
@@ -307,7 +345,7 @@ KernelPatch patch 与上游 KernelPatch 建置。
 完整清单见 [docs/SPEC_ZH-TW.md](docs/SPEC_ZH-TW.md)。重要项目：
 
 * Hook 位于内层 VFS 函数而非 syscall 入口：compat 路径可能绕过；
-  `open_by_handle_at`、`writev`／`pwritev`、mmap、挂载后文件系统层写入未涵盖，
+  `open_by_handle_at`、`writev`／`pwritev`／`splice`／`sendfile`／`copy_file_range`、mmap、挂载后文件系统层写入未涵盖，
   部分 io_uring opcode 路径也可能绕过内层 hook。
 * 本模块使用 `hook_wrap`。宿主缺少 BTF 或 `hook_wrap` 符号时会加载失败；
   若目标符号不存在或 `hook_wrap` 失败，该 hook 会被跳过，`loaded:` 行显示 0。
@@ -315,7 +353,7 @@ KernelPatch patch 与上游 KernelPatch 建置。
 * 检查与原始 open 是两个阶段；能在那之间竞速替换路径的 Root 行程，不在
   保证范围内。
 * Hook 是全系统的：每次 `do_filp_open` 写入打开会多做一次 `O_PATH` 解析，
-  每次 `vfs_write` 会做快速 32-byte 计数检查，每次 `vfs_ioctl` 会检查破坏性
+  每次 `vfs_write` 只在写入范围与 [2048,2080) 重叠时做 misc 检查，每次 `vfs_ioctl` 会检查破坏性
   指令。对大量打开／写入／ioctl 的工作负载会增加开销。
 * SELinux context 为尽力而为（procfs／`security_getprocattr`）；读不到时多数
   行程仍会用路径／UID 判断，并把字段记录为 `unknown`。`system_server` 因为
@@ -331,7 +369,7 @@ KernelPatch patch 与上游 KernelPatch 建置。
 
 ## 安全提醒
 
-修改底层分区可能让设备永久变砖。请保留可验证的备份。缺省已改为 ENFORCE：第一次开机请以 `--args "dryrun"`（observe）加载，确认 partition map 与 hook 旗标后再依赖强制模式；不要在尚未测试救援路径的设备上 enforce。设备特定分区的增补与测试请由 zako 负责。
+修改底层分区可能让设备永久变砖。请保留可验证的备份。本次版本缺省为 DRYRUN：只记录。确认 partition map 与 hook 旗标后，再以 `--args "enforce"` 或 `enforce` 切换；不要在尚未测试救援路径的设备上 enforce。设备特定分区的增补与测试请由 zako 负责。
 
 ## 授权
 
