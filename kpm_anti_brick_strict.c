@@ -11,11 +11,16 @@
  * Kernel: Linux 5.10 / 5.15 / 6.1 / 6.6 GKI, ARM64.
  *
  * Design notes:
- *  - No direct dereference of task_struct / file / inode private fields.
- *    current->pid/comm come from KernelPatch's exported task offsets; the
- *    file/inode offsets needed for device checks come from the running
- *    kernel's BTF at module init.  If BTF is unavailable the module stays in
- *    DRYRUN (log-only) mode.
+ *  - Parent-chain fields use KernelPatch's task/cred/mm offset tables and
+ *    BTF real_parent; ancestor cmdlines use get_task_mm()+access_remote_vm().
+ *    File/inode/filename/open_flags offsets come from BTF.  Incomplete
+ *    readiness (BTF/offsets/map/init) forces DRYRUN.
+ *  - Default mode is ENFORCE.  Only exact whitespace-separated dryrun/observe
+ *    load arguments select DRYRUN.  A failed do_filp_open hook is UNPROTECTED
+ *    and forces DRYRUN; other hook failures keep ENFORCE as DEGRADED.
+ *  - All mode switches and all OTA/boot/reload relaxations require the
+ *    load-time key=<secret>.  Mode-switch attempts are audited with
+ *    result/reason/uid/pid/comm; key material is never logged.
  *  - All user pointers are read with a kernel copy helper resolved at init;
  *    they are never dereferenced directly.
  *  - Hooks use hook_wrap() on inner kernel C functions (do_filp_open,
@@ -55,7 +60,7 @@
 #include <uapi/linux/stat.h>
 
 KPM_NAME("kpm_anti_brick_strict");
-KPM_VERSION("1.0.5");
+KPM_VERSION("1.0.6");
 KPM_LICENSE("GPL v2");
 KPM_AUTHOR("zako");
 KPM_DESCRIPTION("Strict anti-brick KPM: block unauthorized partition writes, slot switches and interpreter abuse");
@@ -73,10 +78,10 @@ struct kpm_command_decl {
 _Static_assert(sizeof(struct kpm_command_decl) == 288, "KPM command record size");
 
 static const struct kpm_command_decl __kpm_commands[] __attribute__((used)) __attribute__((section(".kpm.commands"))) __attribute__((aligned(1))) = {
-    { "enforce", "", "Switch to ENFORCE mode (no key required)" },
+    { "enforce", "", "Switch to ENFORCE mode (requires key=<secret>)" },
     { "observe", "", "Switch to observe/DRYRUN mode (requires key=<secret>)" },
     { "logs", "", "Show the latest 15 anti-brick log events (deduplicated ALLOW)" },
-    { "status", "", "Show current mode, key state, readiness, partition map and windows" },
+    { "status", "", "Show hooks/protection state, mode, key state, readiness, partition map and windows" },
 };
 
 /* ------------------------------------------------------------------------- */
@@ -184,7 +189,8 @@ static bool g_btf_ok;
 static bool g_ready;                 /* full open/ioctl/name resolution path */
 static bool g_slot_guard_supported;  /* misc metadata write guard can work */
 static bool g_misc_valid;
-static bool g_dryrun = true;         /* safe default: first run is log-only */
+static bool g_dryrun = false;        /* default ENFORCE; dryrun/observe load word opts into log-only */
+static bool g_init_incomplete;       /* readiness/map incomplete; forces DRYRUN */
 static bool g_map_ready;
 static bool g_selinux_ok;
 static bool g_hook_open, g_hook_mknodat, g_hook_ioctl, g_hook_reboot, g_hook_write;
@@ -2951,20 +2957,73 @@ static void kp_control_reply(char *out_msg, int outlen, const char *text)
 
 static const char kp_help_text[] =
     "kpm_anti_brick_strict commands:\n"
-    "  enforce                switch to ENFORCE mode (no key required)\n"
+    "  enforce                switch to ENFORCE mode (requires key=<secret>)\n"
     "  observe                switch to observe/DRYRUN mode (requires key=<secret>)\n"
     "  logs                   show the latest 15 anti-brick log events (ALLOW merged)\n"
-    "  status                 show mode, BTF/offset readiness, partition map count and OTA window\n"
-    "  mode enforce           alias of enforce\n"
-    "  mode dryrun            alias of observe\n"
-    "  reload                 rescan /dev/block/by-name and rebuild the dev_t map\n"
-    "  arm ota [seconds]      allow boot_control HAL / bootctl slot changes for N seconds (default 600, max 7200)\n"
-    "  arm boot [seconds]     allow ksud boot-patch/boot-restore without manager ancestor for N seconds (default 300, max 3600)\n"
-    "  ota off                clear the OTA window\n"
-    "  boot off               clear the boot-patch window\n"
-    "  protected commands require key=<secret>: observe, mode dryrun, reload, arm/ota/boot on\n"
-    "  set the load key with --args 'key=<secret>' (never logged)\n"
+    "  status                 show mode, hooks/protection state, readiness, partition map and windows\n"
+    "  mode enforce           alias of enforce (requires key=<secret>)\n"
+    "  mode dryrun            alias of observe (requires key=<secret>)\n"
+    "  reload                 rescan /dev/block/by-name and rebuild the dev_t map (requires key=<secret>)\n"
+    "  arm ota [seconds]      allow boot_control HAL / bootctl slot changes for N seconds (default 600, max 7200; requires key)\n"
+    "  arm boot [seconds]     allow ksud boot-patch/boot-restore without manager ancestor for N seconds (default 300, max 3600; requires key)\n"
+    "  ota off                clear the OTA window (requires key=<secret>)\n"
+    "  boot off               clear the boot-patch window (requires key=<secret>)\n"
+    "  default load mode is ENFORCE; only exact dryrun/observe load words start DRYRUN\n"
+    "  protected commands require key=<secret>: enforce, observe, mode enforce, mode dryrun, reload, arm/ota/boot on/off\n"
+    "  set the load key with --args 'key=<secret>' (never logged; no random key generation)\n"
+    "  mode-switch attempts are audited in dmesg with result/reason/uid/pid/comm\n"
+    "  status and logs do not require a key\n"
     "  help                   this text\n";
+
+/* Hook-install/protection summary used by status and load diagnostics. */
+static void kp_hooks_line(char *out, size_t n)
+{
+    if (!out || n == 0) return;
+    kp_snprintf(out, n,
+                "do_filp_open=%d do_mknodat=%d vfs_ioctl=%d ksys_ioctl=%d kernel_restart=%d vfs_write=%d",
+                g_hook_open, g_hook_mknodat,
+                (g_hook_ioctl && g_ioctl_hook_func == g_fn_vfs_ioctl),
+                (g_hook_ioctl && g_ioctl_hook_func == g_fn_ksys_ioctl),
+                g_hook_reboot, g_hook_write);
+}
+
+static void kp_failed_add(char *out, int *off, int n, const char *name)
+{
+    if (*off > 0) kp_appendf(out, off, n, ",");
+    kp_appendf(out, off, n, "%s", name);
+}
+
+static void kp_failed_items(char *out, size_t n)
+{
+    int off = 0;
+
+    if (!out || n == 0) return;
+    out[0] = 0;
+    if (!g_hook_open) kp_failed_add(out, &off, (int)n, "do_filp_open");
+    if (!g_hook_mknodat) kp_failed_add(out, &off, (int)n, "do_mknodat");
+    if (!g_hook_ioctl) kp_failed_add(out, &off, (int)n, "ioctl");
+    if (!g_hook_reboot) kp_failed_add(out, &off, (int)n, "kernel_restart");
+    if (!g_hook_write) kp_failed_add(out, &off, (int)n, "vfs_write");
+    if (g_init_incomplete) kp_failed_add(out, &off, (int)n, "init");
+}
+
+static const char *kp_protection_state(void)
+{
+    if (!g_hook_open) return "UNPROTECTED";
+    if (g_init_incomplete) return "INCOMPLETE";
+    if (!g_hook_mknodat || !g_hook_ioctl || !g_hook_reboot || !g_hook_write)
+        return "DEGRADED";
+    return "PROTECTED";
+}
+
+/* Mode-switch audit in dmesg; never receives key material. */
+static void kp_mode_audit(const char *target, const char *result, const char *reason)
+{
+    struct proc_info pi;
+
+    kp_get_proc_info(&pi);
+    kp_log_event("MODE_SWITCH", result, reason, target, 0, false, "control", &pi);
+}
 
 static u64 kp_hash_key(const char *key)
 {
@@ -3108,9 +3167,16 @@ static long anti_brick_control0(const char *args, char *__user out_msg, int outl
     }
 
     if (kp_strcmp(cmd, "status") == 0) {
+        char hooks[160];
+        char failed[128];
+        const char *protection = kp_protection_state();
+
+        kp_hooks_line(hooks, sizeof(hooks));
+        kp_failed_items(failed, sizeof(failed));
+        if (!failed[0]) kp_strlcpy(failed, "none", sizeof(failed));
         kp_appendf(out, &off, (int)sizeof(out),
-                   "name=kpm_anti_brick_strict version=1.0.5 mode=%s btf=%s ready=%s selinux=%s parts=%d map=%s slot_guard=%s misc_valid=%s ota=%s key=%s\n",
-                   g_dryrun ? "DRYRUN" : "ENFORCE",
+                   "name=kpm_anti_brick_strict version=1.0.6 mode=%s protection=%s btf=%s ready=%s selinux=%s parts=%d map=%s slot_guard=%s misc_valid=%s ota=%s key=%s\n",
+                   g_dryrun ? "DRYRUN" : "ENFORCE", protection,
                    g_btf_ok ? "yes" : "no",
                    g_ready ? "yes" : "no",
                    g_selinux_ok ? "yes" : "no",
@@ -3122,6 +3188,8 @@ static long anti_brick_control0(const char *args, char *__user out_msg, int outl
                    g_key_set ? "set" : "none");
         kp_appendf(out, &off, (int)sizeof(out), "boot_arm=%s\n",
                    kp_boot_arm_active() ? "armed" : "off");
+        kp_appendf(out, &off, (int)sizeof(out), "hooks(%s)\n", hooks);
+        kp_appendf(out, &off, (int)sizeof(out), "failed=%s\n", failed);
         kp_appendf(out, &off, (int)sizeof(out), "procerr=%s err=%ld\n",
                    g_proc_err_what ? g_proc_err_what : "none",
                    g_proc_err_code);
@@ -3130,32 +3198,46 @@ static long anti_brick_control0(const char *args, char *__user out_msg, int outl
     }
 
     if (kp_strcmp(cmd, "mode") == 0) {
+        const char *target = arg1;
+
+        if (kp_strcmp(arg1, "enforce") != 0 && kp_strcmp(arg1, "dryrun") != 0) {
+            kp_control_reply(out_msg, outlen, "usage: mode dryrun|enforce\n");
+            return 0;
+        }
+        if (!g_key_set) {
+            kp_mode_audit(target, "BLOCK", "mode-no-key");
+            kp_control_reply(out_msg, outlen,
+                             "refused: no load key configured (use --args 'key=<secret>')\n");
+            return 0;
+        }
+        if (!key_ok) {
+            kp_mode_audit(target, "BLOCK", "mode-bad-key");
+            kp_control_reply(out_msg, outlen, "refused: bad or missing key\n");
+            return 0;
+        }
         if (kp_strcmp(arg1, "enforce") == 0) {
             if (!g_ready || !g_map_ready) {
                 g_dryrun = true;
+                kp_mode_audit(target, "BLOCK", "mode-incomplete");
                 kp_control_reply(out_msg, outlen,
                                  "refused: BTF/offset readiness or partition map is incomplete; staying in DRYRUN\n");
                 return 0;
             }
+            if (!g_hook_open) {
+                g_dryrun = true;
+                kp_mode_audit(target, "BLOCK", "mode-unprotected");
+                kp_control_reply(out_msg, outlen,
+                                 "refused: do_filp_open hook is not installed; staying in DRYRUN\n");
+                return 0;
+            }
             g_dryrun = false;
+            kp_mode_audit(target, "ALLOW", "mode-ok");
             kp_control_reply(out_msg, outlen, "mode=ENFORCE\n");
             return 0;
         }
-        if (kp_strcmp(arg1, "dryrun") == 0) {
-            if (!g_key_set) {
-                kp_control_reply(out_msg, outlen,
-                                 "refused: no load key configured (use --args 'key=<secret>')\n");
-                return 0;
-            }
-            if (!key_ok) {
-                kp_control_reply(out_msg, outlen, "refused: bad or missing key\n");
-                return 0;
-            }
-            g_dryrun = true;
-            kp_control_reply(out_msg, outlen, "mode=DRYRUN\n");
-            return 0;
-        }
-        kp_control_reply(out_msg, outlen, "usage: mode dryrun|enforce\n");
+        g_dryrun = true;
+        kp_mode_audit(target, "ALLOW", "mode-ok");
+        kp_control_reply(out_msg, outlen, "mode=DRYRUN\n");
         return 0;
     }
 
@@ -3175,15 +3257,24 @@ static long anti_brick_control0(const char *args, char *__user out_msg, int outl
                                   p_copy_from_user && g_off_file_f_pos >= 0 &&
                                   g_off_file_f_inode >= 0 && g_off_inode_i_mode >= 0 &&
                                   g_off_inode_i_rdev >= 0 && g_misc_dev_known);
-        if (!g_map_ready && !g_dryrun) {
+        g_init_incomplete = (!g_ready || !g_map_ready);
+        if (g_init_incomplete) {
+            if (!g_dryrun)
+                pr_warn(KPM_TAG " reload produced an empty partition map/readiness; forcing DRYRUN\n");
             g_dryrun = true;
-            pr_warn(KPM_TAG " reload produced an empty partition map; forcing DRYRUN\n");
         }
-        kp_appendf(out, &off, (int)sizeof(out),
-                   "reload: parts=%d map=%s slot_guard=%s misc_valid=%s\n",
-                   g_part_count, g_map_ready ? "ready" : "empty",
-                   g_slot_guard_supported ? "supported" : "unsupported",
-                   g_misc_valid ? "yes" : "no");
+        {
+            char failed[128];
+            const char *protection = kp_protection_state();
+
+            kp_failed_items(failed, sizeof(failed));
+            if (!failed[0]) kp_strlcpy(failed, "none", sizeof(failed));
+            kp_appendf(out, &off, (int)sizeof(out),
+                       "reload: parts=%d map=%s slot_guard=%s misc_valid=%s protection=%s failed=%s\n",
+                       g_part_count, g_map_ready ? "ready" : "empty",
+                       g_slot_guard_supported ? "supported" : "unsupported",
+                       g_misc_valid ? "yes" : "no", protection, failed);
+        }
         kp_control_reply(out_msg, outlen, out);
         return 0;
     }
@@ -3212,6 +3303,15 @@ static long anti_brick_control0(const char *args, char *__user out_msg, int outl
         }
 
         if (kp_strcmp(sub, "off") == 0) {
+            if (!g_key_set) {
+                kp_control_reply(out_msg, outlen,
+                                 "refused: no load key configured (use --args 'key=<secret>')\n");
+                return 0;
+            }
+            if (!key_ok) {
+                kp_control_reply(out_msg, outlen, "refused: bad or missing key\n");
+                return 0;
+            }
             if (is_ota) {
                 g_ota_until = 0;
                 kp_control_reply(out_msg, outlen, "ota=off\n");
@@ -3259,10 +3359,34 @@ static long anti_brick_control0(const char *args, char *__user out_msg, int outl
 /* Module init / exit                                                        */
 /* ------------------------------------------------------------------------- */
 
-static bool kp_args_contains(const char *args, const char *needle)
+/* Full-token match: whitespace/tab separates tokens; substrings do not match. */
+static bool kp_args_has_word(const char *args, const char *word)
 {
-    if (!args || !needle) return false;
-    return kp_contains(args, needle);
+    const char *p = args;
+    size_t wlen, i;
+
+    if (!args || !word || !word[0]) return false;
+    wlen = kp_strlen(word);
+    while (*p) {
+        const char *start;
+        size_t len;
+        bool same = true;
+
+        while (*p == ' ' || *p == '\t') p++;
+        if (!*p) break;
+        start = p;
+        while (*p && *p != ' ' && *p != '\t') p++;
+        len = (size_t)(p - start);
+        if (len != wlen) continue;
+        for (i = 0; i < len; i++) {
+            if (start[i] != word[i]) {
+                same = false;
+                break;
+            }
+        }
+        if (same) return true;
+    }
+    return false;
 }
 
 static void kp_install_hooks(void)
@@ -3388,10 +3512,10 @@ static long anti_brick_init(const char *args, const char *event, void *__user re
     g_load_nonce = get_random_u64();
     if (!g_load_nonce)
         g_load_nonce = (u64)kp_now_seconds() ^ (u64)(unsigned long)current;
-    g_dryrun = true; /* this version defaults to DRYRUN for device testing */
-    if (kp_args_contains(pargs, "enforce") && !kp_args_contains(pargs, "dryrun") &&
-        !kp_args_contains(pargs, "observe"))
-        g_dryrun = false;
+    /* Default ENFORCE.  Only exact whitespace-separated dryrun/observe
+     * tokens select DRYRUN.  The key token was already removed above. */
+    g_dryrun = kp_args_has_word(pargs, "dryrun") ||
+               kp_args_has_word(pargs, "observe");
 
     kp_init_functions();
     kp_init_offsets();
@@ -3421,23 +3545,39 @@ static long anti_brick_init(const char *args, const char *event, void *__user re
         g_selinux_ok = !kp_ctx_unknown(ctx);
     }
 
-    if ((!g_ready || !g_map_ready) && !g_dryrun) {
+    g_init_incomplete = (!g_ready || !g_map_ready);
+    if (g_init_incomplete) {
+        if (!g_dryrun)
+            pr_warn(KPM_TAG " BTF/offset readiness or partition map incomplete; forcing DRYRUN\n");
         g_dryrun = true;
-        pr_warn(KPM_TAG " BTF/offset readiness or partition map incomplete; forcing DRYRUN\n");
     }
 
     kp_install_hooks();
+    if (!g_hook_open) {
+        if (!g_dryrun)
+            pr_warn(KPM_TAG " do_filp_open hook failed; forcing DRYRUN (UNPROTECTED)\n");
+        g_dryrun = true;
+    }
 
-    pr_info(KPM_TAG
-            " loaded: mode=%s btf=%d ready=%d selinux=%d parts=%d map=%d "
-            "slot_guard=%d misc_valid=%d load_nonce=%016llx key=%d "
-            "hooks(do_filp_open=%d do_mknodat=%d vfs_ioctl=%d ksys_ioctl=%d kernel_restart=%d vfs_write=%d)\n",
-            g_dryrun ? "DRYRUN" : "ENFORCE", g_btf_ok, g_ready, g_selinux_ok,
-            g_part_count, g_map_ready, g_slot_guard_supported, g_misc_valid,
-            g_load_nonce, g_key_set, g_hook_open, g_hook_mknodat,
-            (g_hook_ioctl && g_ioctl_hook_func == g_fn_vfs_ioctl),
-            (g_hook_ioctl && g_ioctl_hook_func == g_fn_ksys_ioctl),
-            g_hook_reboot, g_hook_write);
+    {
+        char hooks[160];
+        char failed[128];
+        const char *protection;
+
+        kp_hooks_line(hooks, sizeof(hooks));
+        kp_failed_items(failed, sizeof(failed));
+        if (!failed[0]) kp_strlcpy(failed, "none", sizeof(failed));
+        protection = kp_protection_state();
+        pr_info(KPM_TAG
+                " loaded: mode=%s protection=%s failed=%s btf=%d ready=%d selinux=%d parts=%d map=%d "
+                "slot_guard=%d misc_valid=%d load_nonce=%016llx key=%d hooks(%s)\n",
+                g_dryrun ? "DRYRUN" : "ENFORCE", protection, failed,
+                g_btf_ok, g_ready, g_selinux_ok, g_part_count, g_map_ready,
+                g_slot_guard_supported, g_misc_valid, g_load_nonce, g_key_set, hooks);
+        if (kp_strcmp(protection, "PROTECTED") != 0)
+            pr_warn(KPM_TAG " protection=%s failed=%s hooks(%s)\n",
+                    protection, failed, hooks);
+    }
     return 0;
 }
 

@@ -12,7 +12,7 @@ KernelPatch／Magisk 類 KPM 宿主設計。
 * 模組名稱：`kpm_anti_brick_strict`
 * 產物：`kpm_anti_brick_strict.kpm`
 * 目標：ARM64、Linux 5.10／5.15／6.1／6.6 GKI
-* 預設模式：**DRYRUN**（只記錄；`--args "enforce"` 或 `enforce` 才開始攔截）
+* 預設模式：**ENFORCE**（只有以空白／Tab 分隔的完整 `dryrun`／`observe` 載入單詞才會啟動 DRYRUN）
 * 作者：zako
 * 授權：GPL-2.0-only
 
@@ -202,28 +202,28 @@ SukiSU 目前 `on_post_fs_data()` 的順序是：先執行一般
 1. 從 Actions Artifact 或 Release 下載 `kpm_anti_brick_strict.kpm`。
 2. 複製到 `/data/adb/kpm/`，並以明確模式安裝：
 
-本次版本預設為 DRYRUN。安裝：
+本模組預設為 ENFORCE。安裝：
 
 ```sh
 ksud kpm install /data/adb/kpm/kpm_anti_brick_strict.kpm \
   --stage post-fs-data --load
 ```
 
-若要直接以 ENFORCE 模式啟動：
+若要啟動為 DRYRUN，請加入完整單詞 `dryrun`（或 `observe`）：
 
 ```sh
 ksud kpm install /data/adb/kpm/kpm_anti_brick_strict.kpm \
-  --stage post-fs-data --args "enforce" --load
+  --stage post-fs-data --args "dryrun" --load
 ```
 
 若要設定載入／控制金鑰，請在 `--args` 加入 `key=<secret>`，例如
-`--args "key=<secret>"` 或 `--args "key=<secret> enforce"`；受保護的控制
+`--args "key=<secret>"` 或 `--args "key=<secret> dryrun"`；受保護的控制
 指令也要帶相同的 `key=<secret>`。
 
 之後可用下列指令修改載入參數：
 
 ```sh
-ksud kpm set kpm_anti_brick_strict --args "enforce"
+ksud kpm set kpm_anti_brick_strict --args "key=<secret>"
 ksud kpm reload kpm_anti_brick_strict
 ```
 
@@ -234,28 +234,32 @@ ksud kpm reload kpm_anti_brick_strict
 ```sh
 ksud kpm run kpm_anti_brick_strict "help"
 ksud kpm run kpm_anti_brick_strict "status"
-ksud kpm run kpm_anti_brick_strict "enforce"
+ksud kpm run kpm_anti_brick_strict "enforce key=<secret>"
 ksud kpm run kpm_anti_brick_strict "observe key=<secret>"
 ksud kpm run kpm_anti_brick_strict "logs"
-ksud kpm run kpm_anti_brick_strict "mode enforce"
+ksud kpm run kpm_anti_brick_strict "mode enforce key=<secret>"
 ksud kpm run kpm_anti_brick_strict "mode dryrun key=<secret>"
 ksud kpm run kpm_anti_brick_strict "reload key=<secret>"
 ksud kpm run kpm_anti_brick_strict "arm ota 600 key=<secret>"
 ksud kpm run kpm_anti_brick_strict "ota on 600 key=<secret>"
-ksud kpm run kpm_anti_brick_strict "ota off"
+ksud kpm run kpm_anti_brick_strict "ota off key=<secret>"
 ksud kpm run kpm_anti_brick_strict "arm boot 300 key=<secret>"
 ksud kpm run kpm_anti_brick_strict "boot on 300 key=<secret>"
-ksud kpm run kpm_anti_brick_strict "boot off"
+ksud kpm run kpm_anti_brick_strict "boot off key=<secret>"
 ```
 
-## 控制金鑰與 v1.0.5 行為
+## 控制金鑰與 v1.0.6 行為
 
-受保護的指令為 `observe`、`mode dryrun`、`reload`，以及 `arm`／`ota`／`boot`
-的開啟指令。載入時以 `--args "key=<secret>"` 設定；控制指令加入
-`key=<secret>`，例如
-`ksud kpm run kpm_anti_brick_strict "observe key=<secret>"`。這個 token 會在
-解析指令前移除、絕不寫入日誌，模組只在核心記憶體保留 FNV-1a 64-bit hash。
-`enforce`、`mode enforce`、`logs`、`status`、`ota off`／`boot off` 不需要金鑰。
+受保護的指令為 `enforce`、`observe`、`mode enforce`、`mode dryrun`、`reload`，
+以及 `arm`／`ota`／`boot` 的開啟與關閉。金鑰只在載入時以
+`--args "key=<secret>"` 設定，不隨機生成；控制指令的 `key=<secret>` 只是
+驗證，不是重新設定，例如
+`ksud kpm run kpm_anti_brick_strict "enforce key=<secret>"` 與
+`ksud kpm run kpm_anti_brick_strict "ota off key=<secret>"`。這個 token 會在
+解析前移除、絕不寫入日誌，模組只在核心記憶體保留 FNV-1a 64-bit hash；明文
+與雜湊值都不會出現在日誌。`logs` 與 `status` 不需要金鑰。每次模式切換嘗試
+（成功或被拒）都會在 dmesg 記錄 result／reason／UID／PID／comm；完整性
+不足或 `do_filp_open` 失敗時的自動退回 DRYRUN 不需要金鑰。
 
 **Root 邊界：** 這不是對其他 Root 行程的祕密。SukiSU 會把 KPM 載入參數寫在
 磁碟上，其他 Root 行程可讀管理器檔案與行程命令列，Root 也可透過 KPM 讀取
@@ -275,13 +279,14 @@ ksud kpm run kpm_anti_brick_strict "boot off"
 ## SukiSU UI 指令
 
 模組在 `.kpm.commands` ELF section 宣告 `enforce`、`observe`、`logs`、`status`，
-SukiSU 介面會顯示為按鈕；`mode enforce`／`mode dryrun` 仍可使用。`observe`
-按鈕不會帶金鑰，會被拒絕；請用原始參數編輯器或 `ksud` 加上
-`key=<secret>`。`enforce`、`logs`、`status` 不需要金鑰。`logs` 會在 Output
+SukiSU 介面會顯示為按鈕；`mode enforce`／`mode dryrun` 仍可使用。`enforce`
+與 `observe` 按鈕不會帶金鑰，會被拒絕；請用原始參數編輯器或 `ksud` 加上
+`key=<secret>`。`logs`、`status` 不需要金鑰。`status` 會列出每個 Hook 的
+安裝狀態與整體保護狀態；`logs` 會在 Output
 彈窗回傳最近 15 筆精簡事件；重複的 ALLOW 會合併為 `xN` 計數，BLOCK／DRYRUN
 另外保存，不會被 ALLOW 洪水擠出。
 
-BTF／offset 尚未就緒時，`mode enforce` 會被拒絕。
+BTF／offset／map 不完整或 `do_filp_open` hook 失敗時，`mode enforce` 會被拒絕；其他 Hook 失敗時維持 ENFORCE，但標示 DEGRADED 並列出失敗項目。
 
 ## 日誌收集腳本
 
@@ -335,7 +340,7 @@ KernelPatch patch 與上游 KernelPatch 建置。
 ## 信任前請先驗證
 
 1. 備份 `boot`、`init_boot`、`vbmeta`、`modemst1`、`modemst2`、`persist`。
-2. 以預設 DRYRUN 載入，檢查 `status`，並確認 load 行的所需 hooks 為 1
+2. 第一次驗證請以 `--args "dryrun"`（observe 模式）載入；預設是 ENFORCE。檢查 `status`，並確認 load 行的所需 hooks 為 1
    （ioctl 的 `vfs_ioctl`／`ksys_ioctl` 其中一個為 1），dmesg 沒有
    `Unexpected kernel BRK exception`。
 3. 不要寫入任何受保護分區；只做讀取安全的檢查（例如唯讀開啟 `boot` 不應被
@@ -372,8 +377,16 @@ KernelPatch patch 與上游 KernelPatch 建置。
 
 ## 安全提醒
 
-修改底層分區可能讓裝置永久變磚。請保留可驗證的備份。本次版本預設為 DRYRUN：只記錄。確認 partition map 與 hook 旗標後，再以 `--args "enforce"` 或 `enforce` 切換；不要在尚未測試救援路徑的裝置上 enforce。裝置特定分區的增補與測試請由 zako 負責。
+修改底層分區可能讓裝置永久變磚。請保留可驗證的備份。本次版本預設為 ENFORCE。第一次開機請以 `--args "dryrun"`（observe）載入，確認 partition map 與 hook 旗標後，再用已驗證的金鑰切換到 ENFORCE；不要在尚未測試救援路徑的裝置上 enforce。裝置特定分區的增補與測試請由 zako 負責。
 
 ## 授權
 
 GPL-2.0-only。請見 [LICENSE](LICENSE)。
+
+## 更新日誌（v1.0.6）
+
+* 預設載入模式改為 ENFORCE；只有以空白／Tab 分隔的完整 `dryrun`／`observe` 載入單詞才會選擇 DRYRUN。
+* 完整性／分區表不足仍會自動退回 DRYRUN。`do_filp_open` hook 失敗時標示 UNPROTECTED 並退回 DRYRUN；其他 Hook 失敗時維持 ENFORCE、標示 DEGRADED，並在 `status`／dmesg 列出失敗項目。
+* 所有模式切換指令（含 ENFORCE）、所有 OTA／boot 開關與 `reload` 都需要載入時設定的 `key=<secret>`；不隨機生成金鑰，也不記錄明文或雜湊值。`status`／`logs` 不需要金鑰。
+* 每次模式切換嘗試都會在 dmesg 記錄結果、原因、UID、PID、comm。
+* `status` 列出每個 Hook 的安裝狀態與整體保護狀態。

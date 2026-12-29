@@ -20,9 +20,10 @@
 
 ## 0. 重要前提
 
-1. 本模組預設為 **DRYRUN**。若要實際攔截，請以 `--args "enforce"` 載入，
-   或執行 `enforce`／`mode enforce`。BTF／offset 尚未就緒時，`enforce` 會被
-   拒絕並強制維持 DRYRUN。
+1. 本模組預設為 **ENFORCE**。只有載入參數中以空白／Tab 分隔的完整
+   `dryrun` 或 `observe` 單詞才會啟動 DRYRUN。分區表、BTF 偏移或初始化不完整
+   時仍自動退回 DRYRUN；`do_filp_open` hook 失敗時標示 UNPROTECTED 並退回
+   DRYRUN，其他 Hook 失敗維持 ENFORCE、標示 DEGRADED。
 2. 模組需要 KernelPatch 匯出的 BTF KPM API：
    `kp_btf_available()`、`kp_btf_member_offset()`。若宿主沒有這兩個符號，
    模組會在 KPM 載入階段因 unknown symbol 而失敗。SukiSU Nova 目前內建的
@@ -507,12 +508,15 @@ help[160]）：`enforce`、`observe`、`logs`、`status`。SukiSU 介面會把�
 按鈕；`mode enforce`／`mode dryrun` 仍為別名。`logs` 由記憶體緩衝區回傳最近 15 筆摘要（`#seq action result t=target c=comm r=reason`），不執行 shell、不讀取檔案；重複的 ALLOW 以 key 合併為 `xN` 計數，BLOCK／DRYRUN 另外保存，不會被 ALLOW 洪水擠出；完整日誌仍在 dmesg。本次版本預設載入模式為 DRYRUN；要切換 ENFORCE 請用
 `--args "enforce"` 或 `enforce` 指令。
 
-控制金鑰：`observe`、`mode dryrun`、`reload`、`arm`／`ota`／`boot` 的開啟
-指令需要 `key=<secret>`；以 `--args "key=<secret>"` 在載入時設定，控制指令
-加入同名 token，例如 `observe key=<secret>`。`enforce`／`mode enforce`／
-`logs`／`status`／`ota off`／`boot off` 不需要。token 在解析前移除、不寫
-日誌，核心只存 FNV-1a 64-bit hash。Root 可讀 SukiSU 保存的參數、行程命令列
-與 KPM 核心記憶體，故此金鑰不是防 Root 邊界；沒有硬體/TEE 支援時做不到。
+控制金鑰：`enforce`、`observe`、`mode enforce`、`mode dryrun`、`reload`、
+`arm`／`ota`／`boot` 的開啟與關閉都需要載入時設定的 `key=<secret>` 驗證；
+載入時以 `--args "key=<secret>"` 設定，不隨機生成。控制指令的 token 只做
+驗證，例如 `enforce key=<secret>`；`status`／`logs` 不需要金鑰。token 在
+解析前移除、不寫日誌，核心只存 FNV-1a 64-bit hash，明文與雜湊都不會進
+日誌。每次模式切換嘗試（成功或被拒）都會在 dmesg 記錄 result／reason／
+UID／PID／comm。完整性不足或 `do_filp_open` 失敗時的自動退回不需要金鑰。
+Root 可讀 SukiSU 保存的參數、行程命令列與 KPM 核心記憶體，故此金鑰不是防
+Root 邊界；沒有硬體/TEE 支援時做不到。
 
 SG_IO／MMC 直通：`SG_IO`（0x2285）、`MMC_IOC_CMD`、`MMC_IOC_MULTI_CMD` 在受
 保護／整顆磁碟、`/dev/sg*`、`/dev/bsg/*`（含唯讀開啟整顆磁碟）上檢查；目前
@@ -685,7 +689,7 @@ pid／comm／cred 偏移）與 `get_task_mm()`／`access_remote_vm()` 讀 cmdlin
 ## 12. 建議測試流程（不執行實際覆寫／清除／重啟）
 
 1. 備份 `boot`、`init_boot`、`vbmeta`、`modemst1`、`modemst2`、`persist`。
-2. 以預設 DRYRUN 載入，執行 `ksud kpm run kpm_anti_brick_strict "status"`。
+2. 第一次驗證以 `--args "dryrun"`（observe 模式）載入（預設是 ENFORCE），執行 `ksud kpm run kpm_anti_brick_strict "status"`。
 3. 確認 `btf=yes`、`ready=yes`、`parts` 大於 0、`misc_valid=yes`，且
    `loaded:` 行的所需 hooks 為 1（ioctl 的 `vfs_ioctl`／`ksys_ioctl` 其中
    一個為 1）；dmesg 沒有 `Unexpected kernel BRK exception`。
@@ -711,6 +715,9 @@ pid／comm／cred 偏移）與 `get_task_mm()`／`access_remote_vm()` 讀 cmdlin
 
 ## 13. 版本與變更
 
+* 1.0.6：預設 ENFORCE、載入參數改完整單詞比對、Hook 保護狀態／DEGRADED／
+  UNPROTECTED、所有模式切換與 OTA／boot 開關／reload 要求金鑰、模式切換
+  審計日誌、status 列出 Hook 與整體保護狀態；作者 zako。
 * 1.0.5：父行程鏈改以 `task_struct`（BTF `real_parent`、KernelPatch pid／comm／cred
   偏移）建立，cmdline 改用 `get_task_mm()`＋`access_remote_vm()`；避開
   `/proc/<pid>/status` 為 `.proc_read`、`kernel_read` 回 `-EINVAL` 的問題。

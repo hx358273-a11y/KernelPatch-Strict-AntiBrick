@@ -12,7 +12,7 @@ that expose the KernelPatch KPM API, including the BTF KPM helpers.
 * KPM name: `kpm_anti_brick_strict`
 * Artifact: `kpm_anti_brick_strict.kpm`
 * Target: ARM64, Linux 5.10 / 5.15 / 6.1 / 6.6 GKI
-* Default mode: **DRYRUN** (log only; use `--args "enforce"` or `enforce` to start blocking)
+* Default mode: **ENFORCE** (only exact whitespace-separated `dryrun`/`observe` load words select DRYRUN)
 * Author: zako
 * License: GPL-2.0-only
 
@@ -227,28 +227,28 @@ also want `customize.sh` operations covered.
 1. Download `kpm_anti_brick_strict.kpm` from the Actions artifact or Release.
 2. Copy it to `/data/adb/kpm/` and install it with an explicit mode:
 
-The module defaults to DRYRUN for this version. Install with:
+The module defaults to ENFORCE. Install with:
 
 ```sh
 ksud kpm install /data/adb/kpm/kpm_anti_brick_strict.kpm \
   --stage post-fs-data --load
 ```
 
-To start in ENFORCE mode, use:
+To start in DRYRUN mode, add the exact `dryrun` (or `observe`) load word:
 
 ```sh
 ksud kpm install /data/adb/kpm/kpm_anti_brick_strict.kpm \
-  --stage post-fs-data --args "enforce" --load
+  --stage post-fs-data --args "dryrun" --load
 ```
 
 To configure a load/control key, add `key=<secret>` to `--args`, for example
-`--args "key=<secret>"` or `--args "key=<secret> enforce"`. Include the same
+`--args "key=<secret>"` or `--args "key=<secret> dryrun"`. Include the same
 `key=<secret>` token in protected control commands.
 
 The module's load argument can be changed later with:
 
 ```sh
-ksud kpm set kpm_anti_brick_strict --args "enforce"
+ksud kpm set kpm_anti_brick_strict --args "key=<secret>"
 ksud kpm reload kpm_anti_brick_strict
 ```
 
@@ -260,30 +260,34 @@ protected commands are needed.
 ```sh
 ksud kpm run kpm_anti_brick_strict "help"
 ksud kpm run kpm_anti_brick_strict "status"
-ksud kpm run kpm_anti_brick_strict "enforce"
+ksud kpm run kpm_anti_brick_strict "enforce key=<secret>"
 ksud kpm run kpm_anti_brick_strict "observe key=<secret>"
 ksud kpm run kpm_anti_brick_strict "logs"
-ksud kpm run kpm_anti_brick_strict "mode enforce"
+ksud kpm run kpm_anti_brick_strict "mode enforce key=<secret>"
 ksud kpm run kpm_anti_brick_strict "mode dryrun key=<secret>"
 ksud kpm run kpm_anti_brick_strict "reload key=<secret>"
 ksud kpm run kpm_anti_brick_strict "arm ota 600 key=<secret>"
 ksud kpm run kpm_anti_brick_strict "ota on 600 key=<secret>"
-ksud kpm run kpm_anti_brick_strict "ota off"
+ksud kpm run kpm_anti_brick_strict "ota off key=<secret>"
 ksud kpm run kpm_anti_brick_strict "arm boot 300 key=<secret>"
 ksud kpm run kpm_anti_brick_strict "boot on 300 key=<secret>"
-ksud kpm run kpm_anti_brick_strict "boot off"
+ksud kpm run kpm_anti_brick_strict "boot off key=<secret>"
 ```
 
-## Control key and v1.0.5 behavior
+## Control key and v1.0.6 behavior
 
-Protected commands are `observe`, `mode dryrun`, `reload`, and `arm`/`ota`/`boot`
-on. Set the key at load with `--args "key=<secret>"`. Add a `key=<secret>` token
-to a protected command, for example
-`ksud kpm run kpm_anti_brick_strict "observe key=<secret>"` and
-`ksud kpm run kpm_anti_brick_strict "arm ota 600 key=<secret>"`. The token is
-removed before command parsing, never logged, and the module keeps only an
-FNV-1a 64-bit hash in kernel memory. `enforce`, `mode enforce`, `logs`, `status`,
-and the `ota off`/`boot off` commands do not require it.
+Protected commands are `enforce`, `observe`, `mode enforce`, `mode dryrun`,
+`reload`, and `arm`/`ota`/`boot` on/off. Set the key only at load with
+`--args "key=<secret>"`; no random key is generated. A control command's
+`key=<secret>` token is verification, not a new key, for example
+`ksud kpm run kpm_anti_brick_strict "enforce key=<secret>"` and
+`ksud kpm run kpm_anti_brick_strict "ota off key=<secret>"`. The token is removed
+before parsing, never logged, and the module keeps only an FNV-1a 64-bit hash in
+kernel memory; neither the plaintext nor the hash is written to logs. `status`
+and `logs` do not require a key. Mode-switch attempts (allowed or refused) are
+audited in dmesg with result/reason/UID/PID/comm. The automatic safety fallback
+to DRYRUN on incomplete readiness or a failed `do_filp_open` hook does not need a
+key.
 
 **Root boundary:** this is not a secret from another root process. SukiSU
 persists the KPM load args on disk, other root processes can read manager files
@@ -307,14 +311,15 @@ until confirmed.
 
 The module declares `enforce`, `observe`, `logs` and `status` in the
 `.kpm.commands` ELF section, so SukiSU shows them as buttons. `mode enforce`
-and `mode dryrun` remain accepted aliases. The `observe` button sends no key and
-is therefore refused; use the raw argument editor or `ksud` with `key=<secret>`.
-`enforce`, `logs` and `status` need no key. `logs` returns the latest 15 compact
+and `mode dryrun` remain accepted aliases. The `enforce` and `observe` buttons
+send no key and are therefore refused; use the raw argument editor or `ksud` with
+`key=<secret>`. `logs` and `status` need no key. `status` lists every hook and
+the overall protection state; `logs` returns the latest 15 compact
 anti-brick events in the Output dialog; repeated ALLOW entries are merged into
 `xN` counts, while BLOCK/DRYRUN entries are retained and are not evicted by
 ALLOW floods.
 
-`mode enforce` is refused while BTF/offset readiness is incomplete.
+`mode enforce` is refused while BTF/offset readiness is incomplete or the `do_filp_open` hook is missing. Other hook failures keep ENFORCE as DEGRADED and list the failed hooks in `status`/dmesg; missing readiness/map forces DRYRUN.
 
 ## Log collector
 
@@ -370,7 +375,7 @@ builds against both the SukiSU KernelPatch patch and upstream KernelPatch.
 ## Verify before trusting
 
 1. Back up `boot`, `init_boot`, `vbmeta`, `modemst1`, `modemst2`, `persist`.
-2. Load in the default DRYRUN mode, check `status`, and confirm the expected hooks in the
+2. For the first verification load with `--args "dryrun"` (observe mode); the default is ENFORCE. Check `status` and confirm the expected hooks in the
    `loaded:` line are 1 (the ioctl pair may show either `vfs_ioctl` or
    `ksys_ioctl`), with no `Unexpected kernel BRK exception` in dmesg.
 3. Do not write any protected partition. Only perform a read-safe check (for
@@ -414,9 +419,17 @@ items:
 
 ## Safety
 
-Editing low-level partitions can permanently brick a device.  Keep verified backups.  The default is now DRYRUN for this version: it only logs. After verifying the map and hook flags, switch to ENFORCE with `--args "enforce"` or the `enforce` command; never enforce on a device whose recovery path has not been tested.  zako is responsible for device-specific partition additions
+Editing low-level partitions can permanently brick a device.  Keep verified backups.  The default is now ENFORCE. For the first boot load with `--args "dryrun"` (observe mode), verify the map and hook flags, then switch to ENFORCE with the verified key; never enforce on a device whose recovery path has not been tested.  zako is responsible for device-specific partition additions
 and testing.
 
 ## License
 
 GPL-2.0-only.  See [LICENSE](LICENSE).
+
+## Changelog (v1.0.6)
+
+* Default load mode is ENFORCE; only exact whitespace-separated `dryrun`/`observe` load tokens select DRYRUN.
+* Incomplete readiness/map still forces DRYRUN. A failed `do_filp_open` hook marks UNPROTECTED and forces DRYRUN; other hook failures keep ENFORCE as DEGRADED and are listed in `status`/dmesg.
+* All mode-switch commands (including ENFORCE), all OTA/boot on/off windows and `reload` require the load-time `key=<secret>`; no key is generated and no key material is logged. `status`/`logs` need no key.
+* Mode-switch attempts are audited in dmesg with result, reason, UID, PID and comm.
+* `status` lists each hook installation state and the overall protection state.

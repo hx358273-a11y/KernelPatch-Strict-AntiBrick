@@ -12,7 +12,7 @@ KernelPatch／Magisk 类 KPM 宿主设计。
 * 模块名称：`kpm_anti_brick_strict`
 * 产物：`kpm_anti_brick_strict.kpm`
 * 目标：ARM64、Linux 5.10／5.15／6.1／6.6 GKI
-* 缺省模式：**DRYRUN**（只记录；`--args "enforce"` 或 `enforce` 才开始拦截）
+* 缺省模式：**ENFORCE**（只有以空白／Tab 分隔的完整 `dryrun`／`observe` 加载单词才会启动 DRYRUN）
 * 作者：zako
 * 授权：GPL-2.0-only
 
@@ -202,28 +202,28 @@ SukiSU 目前 `on_post_fs_data()` 的顺序是：先运行一般
 1. 从 Actions Artifact 或 Release 下载 `kpm_anti_brick_strict.kpm`。
 2. 拷贝到 `/data/adb/kpm/`，并以明确模式安装：
 
-本次版本缺省为 DRYRUN。安装：
+本模块缺省为 ENFORCE。安装：
 
 ```sh
 ksud kpm install /data/adb/kpm/kpm_anti_brick_strict.kpm \
   --stage post-fs-data --load
 ```
 
-若要直接以 ENFORCE 模式启动：
+若要启动为 DRYRUN，请加入完整单词 `dryrun`（或 `observe`）：
 
 ```sh
 ksud kpm install /data/adb/kpm/kpm_anti_brick_strict.kpm \
-  --stage post-fs-data --args "enforce" --load
+  --stage post-fs-data --args "dryrun" --load
 ```
 
 若要设置加载／控制密钥，请在 `--args` 加入 `key=<secret>`，例如
-`--args "key=<secret>"` 或 `--args "key=<secret> enforce"`；受保护的控制
+`--args "key=<secret>"` 或 `--args "key=<secret> dryrun"`；受保护的控制
 指令也要带相同的 `key=<secret>`。
 
 之后可用下列指令修改加载参数：
 
 ```sh
-ksud kpm set kpm_anti_brick_strict --args "enforce"
+ksud kpm set kpm_anti_brick_strict --args "key=<secret>"
 ksud kpm reload kpm_anti_brick_strict
 ```
 
@@ -234,28 +234,32 @@ ksud kpm reload kpm_anti_brick_strict
 ```sh
 ksud kpm run kpm_anti_brick_strict "help"
 ksud kpm run kpm_anti_brick_strict "status"
-ksud kpm run kpm_anti_brick_strict "enforce"
+ksud kpm run kpm_anti_brick_strict "enforce key=<secret>"
 ksud kpm run kpm_anti_brick_strict "observe key=<secret>"
 ksud kpm run kpm_anti_brick_strict "logs"
-ksud kpm run kpm_anti_brick_strict "mode enforce"
+ksud kpm run kpm_anti_brick_strict "mode enforce key=<secret>"
 ksud kpm run kpm_anti_brick_strict "mode dryrun key=<secret>"
 ksud kpm run kpm_anti_brick_strict "reload key=<secret>"
 ksud kpm run kpm_anti_brick_strict "arm ota 600 key=<secret>"
 ksud kpm run kpm_anti_brick_strict "ota on 600 key=<secret>"
-ksud kpm run kpm_anti_brick_strict "ota off"
+ksud kpm run kpm_anti_brick_strict "ota off key=<secret>"
 ksud kpm run kpm_anti_brick_strict "arm boot 300 key=<secret>"
 ksud kpm run kpm_anti_brick_strict "boot on 300 key=<secret>"
-ksud kpm run kpm_anti_brick_strict "boot off"
+ksud kpm run kpm_anti_brick_strict "boot off key=<secret>"
 ```
 
-## 控制密钥与 v1.0.5 行为
+## 控制密钥与 v1.0.6 行为
 
-受保护的指令为 `observe`、`mode dryrun`、`reload`，以及 `arm`／`ota`／`boot`
-的打开指令。加载时以 `--args "key=<secret>"` 设置；控制指令加入
-`key=<secret>`，例如
-`ksud kpm run kpm_anti_brick_strict "observe key=<secret>"`。这个 token 会在
-解析指令前移除、绝不写入日志，模块只在内核内存保留 FNV-1a 64-bit hash。
-`enforce`、`mode enforce`、`logs`、`status`、`ota off`／`boot off` 不需要密钥。
+受保护的指令为 `enforce`、`observe`、`mode enforce`、`mode dryrun`、`reload`，
+以及 `arm`／`ota`／`boot` 的打开与关闭。密钥只在加载时以
+`--args "key=<secret>"` 设置，不随机生成；控制指令的 `key=<secret>` 只是
+验证，不是重新设置，例如
+`ksud kpm run kpm_anti_brick_strict "enforce key=<secret>"` 与
+`ksud kpm run kpm_anti_brick_strict "ota off key=<secret>"`。这个 token 会在
+解析前移除、绝不写入日志，模块只在内核内存保留 FNV-1a 64-bit hash；明文
+与哈希值都不会出现在日志。`logs` 与 `status` 不需要密钥。每次模式切换尝试
+（成功或被拒）都会在 dmesg 记录 result／reason／UID／PID／comm；完整性
+不足或 `do_filp_open` 失败时的自动退回 DRYRUN 不需要密钥。
 
 **Root 边界：** 这不是对其他 Root 行程的秘密。SukiSU 会把 KPM 加载参数写在
 磁盘上，其他 Root 行程可读管理器文件与行程命令行，Root 也可通过 KPM 读取
@@ -275,13 +279,14 @@ ksud kpm run kpm_anti_brick_strict "boot off"
 ## SukiSU UI 指令
 
 模块在 `.kpm.commands` ELF section 声明 `enforce`、`observe`、`logs`、`status`，
-SukiSU 接口会显示为按钮；`mode enforce`／`mode dryrun` 仍可使用。`observe`
-按钮不会带密钥，会被拒绝；请用原始参数编辑器或 `ksud` 加上
-`key=<secret>`。`enforce`、`logs`、`status` 不需要密钥。`logs` 会在 Output
+SukiSU 接口会显示为按钮；`mode enforce`／`mode dryrun` 仍可使用。`enforce`
+与 `observe` 按钮不会带密钥，会被拒绝；请用原始参数编辑器或 `ksud` 加上
+`key=<secret>`。`logs`、`status` 不需要密钥。`status` 会列出每个 Hook 的
+安装状态与整体保护状态；`logs` 会在 Output
 弹窗回传最近 15 笔精简事件；重复的 ALLOW 会合并为 `xN` 计数，BLOCK／DRYRUN
 另外保存，不会被 ALLOW 洪水挤出。
 
-BTF／offset 尚未就绪时，`mode enforce` 会被拒绝。
+BTF／offset／map 不完整或 `do_filp_open` hook 失败时，`mode enforce` 会被拒绝；其他 Hook 失败时维持 ENFORCE，但标示 DEGRADED 并列出失败项目。
 
 ## 日志收集脚本
 
@@ -335,7 +340,7 @@ KernelPatch patch 与上游 KernelPatch 建置。
 ## 信任前请先验证
 
 1. 备份 `boot`、`init_boot`、`vbmeta`、`modemst1`、`modemst2`、`persist`。
-2. 以缺省 DRYRUN 加载，检查 `status`，并确认 load 行的所需 hooks 为 1
+2. 第一次验证请以 `--args "dryrun"`（observe 模式）加载；缺省是 ENFORCE。检查 `status`，并确认 load 行的所需 hooks 为 1
    （ioctl 的 `vfs_ioctl`／`ksys_ioctl` 其中一个为 1），dmesg 没有
    `Unexpected kernel BRK exception`。
 3. 不要写入任何受保护分区；只做读取安全的检查（例如唯读打开 `boot` 不应被
@@ -372,8 +377,16 @@ KernelPatch patch 与上游 KernelPatch 建置。
 
 ## 安全提醒
 
-修改底层分区可能让设备永久变砖。请保留可验证的备份。本次版本缺省为 DRYRUN：只记录。确认 partition map 与 hook 旗标后，再以 `--args "enforce"` 或 `enforce` 切换；不要在尚未测试救援路径的设备上 enforce。设备特定分区的增补与测试请由 zako 负责。
+修改底层分区可能让设备永久变砖。请保留可验证的备份。本次版本缺省为 ENFORCE。第一次开机请以 `--args "dryrun"`（observe）加载，确认 partition map 与 hook 旗标后，再用已验证的密钥切换到 ENFORCE；不要在尚未测试救援路径的设备上 enforce。设备特定分区的增补与测试请由 zako 负责。
 
 ## 授权
 
 GPL-2.0-only。请见 [LICENSE](LICENSE)。
+
+## 更新日志（v1.0.6）
+
+* 缺省加载模式改为 ENFORCE；只有以空白／Tab 分隔的完整 `dryrun`／`observe` 加载单词才会选择 DRYRUN。
+* 完整性／分区表不足仍会自动退回 DRYRUN。`do_filp_open` hook 失败时标示 UNPROTECTED 并退回 DRYRUN；其他 Hook 失败时维持 ENFORCE、标示 DEGRADED，并在 `status`／dmesg 列出失败项目。
+* 所有模式切换指令（含 ENFORCE）、所有 OTA／boot 开关与 `reload` 都需要加载时设置的 `key=<secret>`；不随机生成密钥，也不记录明文或哈希值。`status`／`logs` 不需要密钥。
+* 每次模式切换尝试都会在 dmesg 记录结果、原因、UID、PID、comm。
+* `status` 列出每个 Hook 的安装状态与整体保护状态。
