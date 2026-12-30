@@ -44,7 +44,10 @@ jobs:
         run: sh -n kpm_antibrick_log.sh
 
       - name: Build KPM
-        run: make TARGET_COMPILE=aarch64-linux-gnu- KP_DIR=KernelPatch
+        run: |
+          set -eu
+          grep -q -- '-mgeneral-regs-only' Makefile
+          make TARGET_COMPILE=aarch64-linux-gnu- KP_DIR=KernelPatch
 
       - name: Verify KPM artifact
         run: |
@@ -62,6 +65,11 @@ jobs:
           fi
           aarch64-linux-gnu-nm -u kpm_anti_brick_strict.o | grep -q ' hook_wrap$'
           aarch64-linux-gnu-nm -u kpm_anti_brick_strict.o | grep -q ' hook_unwrap_remove$'
+          if aarch64-linux-gnu-objdump -d --no-show-raw-insn kpm_anti_brick_strict.kpm | grep -qP '\b[qvsd][0-9]+\b(?!\s*[<:])'; then
+            echo "floating-point/SIMD register (q/v/d/s) found in KPM; build must fail" >&2
+            exit 1
+          fi
+          echo "FP/SIMD register check passed: no q/v/d/s registers"
 
       - name: Upload KPM artifact
         uses: actions/upload-artifact@v4

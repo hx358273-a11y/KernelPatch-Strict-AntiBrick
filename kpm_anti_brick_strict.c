@@ -60,7 +60,7 @@
 #include <uapi/linux/stat.h>
 
 KPM_NAME("kpm_anti_brick_strict");
-KPM_VERSION("1.0.6");
+KPM_VERSION("1.0.7");
 KPM_LICENSE("GPL v2");
 KPM_AUTHOR("zako");
 KPM_DESCRIPTION("Strict anti-brick KPM: block unauthorized partition writes, slot switches and interpreter abuse");
@@ -3175,7 +3175,7 @@ static long anti_brick_control0(const char *args, char *__user out_msg, int outl
         kp_failed_items(failed, sizeof(failed));
         if (!failed[0]) kp_strlcpy(failed, "none", sizeof(failed));
         kp_appendf(out, &off, (int)sizeof(out),
-                   "name=kpm_anti_brick_strict version=1.0.6 mode=%s protection=%s btf=%s ready=%s selinux=%s parts=%d map=%s slot_guard=%s misc_valid=%s ota=%s key=%s\n",
+                   "name=kpm_anti_brick_strict version=1.0.7 mode=%s protection=%s btf=%s ready=%s selinux=%s parts=%d map=%s slot_guard=%s misc_valid=%s ota=%s key=%s\n",
                    g_dryrun ? "DRYRUN" : "ENFORCE", protection,
                    g_btf_ok ? "yes" : "no",
                    g_ready ? "yes" : "no",

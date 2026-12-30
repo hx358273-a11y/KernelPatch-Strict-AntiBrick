@@ -248,7 +248,7 @@ ksud kpm run kpm_anti_brick_strict "boot on 300 key=<secret>"
 ksud kpm run kpm_anti_brick_strict "boot off key=<secret>"
 ```
 
-## 控制密钥与 v1.0.6 行为
+## 控制密钥与 v1.0.7 行为
 
 受保护的指令为 `enforce`、`observe`、`mode enforce`、`mode dryrun`、`reload`，
 以及 `arm`／`ota`／`boot` 的打开与关闭。密钥只在加载时以
@@ -383,7 +383,13 @@ KernelPatch patch 与上游 KernelPatch 建置。
 
 GPL-2.0-only。请见 [LICENSE](LICENSE)。
 
-## 更新日志（v1.0.6）
+## 更新日志
+
+### v1.0.7
+
+* 编译加上 `-mgeneral-regs-only`；链接后反汇编 `.kpm`，若出现任何 `q`／`v`／`d`／`s` 浮点／SIMD 寄存器就让编译失败，避免 `va_list` 副本损坏（`vr_offs=-128`）造成 `vsnprintf` 当机。
+
+### v1.0.6
 
 * 缺省加载模式改为 ENFORCE；只有以空白／Tab 分隔的完整 `dryrun`／`observe` 加载单词才会选择 DRYRUN。
 * 完整性／分区表不足仍会自动退回 DRYRUN。`do_filp_open` hook 失败时标示 UNPROTECTED 并退回 DRYRUN；其他 Hook 失败时维持 ENFORCE、标示 DEGRADED，并在 `status`／dmesg 列出失败项目。

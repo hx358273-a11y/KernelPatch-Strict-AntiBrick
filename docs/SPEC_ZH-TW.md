@@ -715,6 +715,9 @@ pid／comm／cred 偏移）與 `get_task_mm()`／`access_remote_vm()` 讀 cmdlin
 
 ## 13. 版本與變更
 
+* 1.0.7：Makefile／CI 編譯加 `-mgeneral-regs-only`；連結後反組譯 `.kpm`，若出現
+  任何 `q`／`v`／`d`／`s` 浮點／SIMD 暫存器就讓編譯失敗，避免 `va_list` 副本
+  損壞（`vr_offs=-128`）造成 `vsnprintf` 當機；作者 zako。
 * 1.0.6：預設 ENFORCE、載入參數改完整單詞比對、Hook 保護狀態／DEGRADED／
   UNPROTECTED、所有模式切換與 OTA／boot 開關／reload 要求金鑰、模式切換
   審計日誌、status 列出 Hook 與整體保護狀態；作者 zako。

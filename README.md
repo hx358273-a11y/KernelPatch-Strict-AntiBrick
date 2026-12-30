@@ -274,7 +274,7 @@ ksud kpm run kpm_anti_brick_strict "boot on 300 key=<secret>"
 ksud kpm run kpm_anti_brick_strict "boot off key=<secret>"
 ```
 
-## Control key and v1.0.6 behavior
+## Control key and v1.0.7 behavior
 
 Protected commands are `enforce`, `observe`, `mode enforce`, `mode dryrun`,
 `reload`, and `arm`/`ota`/`boot` on/off. Set the key only at load with
@@ -426,7 +426,13 @@ and testing.
 
 GPL-2.0-only.  See [LICENSE](LICENSE).
 
-## Changelog (v1.0.6)
+## Changelog
+
+### v1.0.7
+
+* Build with `-mgeneral-regs-only`. After linking, disassemble the `.kpm` and fail the build if any `q`/`v`/`d`/`s` floating-point/SIMD register is present. This prevents the corrupted `va_list` copy (`vr_offs=-128`) that could panic in `vsnprintf`.
+
+### v1.0.6
 
 * Default load mode is ENFORCE; only exact whitespace-separated `dryrun`/`observe` load tokens select DRYRUN.
 * Incomplete readiness/map still forces DRYRUN. A failed `do_filp_open` hook marks UNPROTECTED and forces DRYRUN; other hook failures keep ENFORCE as DEGRADED and are listed in `status`/dmesg.
